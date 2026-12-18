@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import html
 import json
 import logging
+import re
 from dataclasses import replace
 from typing import Any
 
@@ -151,6 +153,210 @@ def _extract_todos(tool_input: Any) -> list[Any] | None:
 def _todo_summary(todos: list[Any]) -> str:
     done = sum(1 for t in todos if t.status == "completed")
     return f"{done}/{len(todos)} done"
+
+
+# A plan is read in full, so it travels in full, up to a size no real plan
+# reaches. The bound is only there so one runaway call cannot make every poll
+# heavy.
+MAX_PLAN_CHARS = 60_000
+
+
+def _one_line(text: str, limit: int = 160) -> str:
+    return " ".join(text.split())[:limit]
+
+
+def _extract_plan(tool_input: Any) -> str | None:
+    """ExitPlanMode's plan, the markdown the person is asked to approve."""
+    if not isinstance(tool_input, dict):
+        return None
+    plan = tool_input.get("plan")
+    if not isinstance(plan, str) or not plan.strip():
+        return None
+    plan = plan.strip()
+    if len(plan) > MAX_PLAN_CHARS:
+        plan = plan[:MAX_PLAN_CHARS] + "\n\n*… the rest of this plan is in the terminal.*"
+    return plan
+
+
+def _plan_title(plan: str) -> str:
+    """The plan's first line without its heading marks: what a one-line row shows."""
+    first = next((line for line in plan.splitlines() if line.strip()), "")
+    return _one_line(first.lstrip("#").strip())
+
+
+# AskUserQuestion takes at most four questions of at most four options. These
+# bounds are looser than that on purpose: they only stop a malformed call
+# from turning into an unbounded card.
+_MAX_QUESTIONS = 8
+_MAX_OPTIONS = 12
+_MAX_QUESTION_TEXT = 2_000
+
+
+def _extract_questions(source: Any, answers: Any = None) -> list[Any] | None:
+    """AskUserQuestion's questions and options, with the answers if given.
+
+    `source` is the call's input, or the result's record of it, which repeats
+    the questions next to the answers. `answers` maps each question's text to
+    what was chosen, as Claude Code records it. Malformed questions and
+    options are skipped rather than failing the whole card, for the same
+    reason as `_extract_todos`.
+    """
+    from ..transcript import Question, QuestionOption
+
+    if not isinstance(source, dict):
+        return None
+    raw = source.get("questions")
+    if not isinstance(raw, list):
+        return None
+    if not isinstance(answers, dict):
+        answers = {}
+
+    questions = []
+    for item in raw[:_MAX_QUESTIONS]:
+        if not isinstance(item, dict):
+            continue
+        text = item.get("question")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        options = []
+        for option in item.get("options") or []:
+            if isinstance(option, dict):
+                label = option.get("label")
+                description = option.get("description")
+            else:
+                label, description = option, None
+            if not isinstance(label, str) or not label.strip():
+                continue
+            options.append(
+                QuestionOption(
+                    label=label.strip()[:_MAX_QUESTION_TEXT],
+                    description=(
+                        description.strip()[:_MAX_QUESTION_TEXT]
+                        if isinstance(description, str)
+                        else ""
+                    ),
+                )
+            )
+            if len(options) >= _MAX_OPTIONS:
+                break
+        header = item.get("header")
+        answer = answers.get(text)
+        questions.append(
+            Question(
+                question=text.strip()[:_MAX_QUESTION_TEXT],
+                header=header.strip() if isinstance(header, str) else "",
+                multi_select=bool(item.get("multiSelect")),
+                options=options,
+                answer=answer.strip()[:_MAX_QUESTION_TEXT] if isinstance(answer, str) else None,
+            )
+        )
+    return questions or None
+
+
+# Claude Code records some of what happens at its own prompt as `user` turns:
+# a slash command and whatever it printed, a `!` shell command and its output,
+# a background task reporting back, an interruption. None of it is something
+# the person asked the agent for, and shown as "You" it looked exactly like a
+# request — and took over "Last asked" from the real one.
+#
+# Each of these is a record made only of Claude Code's own tags, so a text is
+# treated as one only when nothing is left over once the tags are taken away.
+# Anything else is what the person typed and is left as it is, tags included.
+# `skill-format` rides along when the command is a skill; any other
+# `command-*` tag a newer version adds is still part of the same record.
+_COMMAND_TAG = re.compile(r"<(command-[a-z]+|skill-format)>(.*?)</\1>\s*", re.S)
+_COMMAND_OUTPUT_TAG = re.compile(
+    r"<(local-command-stdout|local-command-stderr|local-command-caveat"
+    r"|bash-stdout|bash-stderr)>.*?</\1>\s*",
+    re.S,
+)
+_SHELL_INPUT = re.compile(r"<bash-input>(.*)</bash-input>", re.S)
+_TASK_SUMMARY = re.compile(r"<summary>(.*?)</summary>", re.S)
+_INTERRUPTED = re.compile(r"\[Request interrupted by user(?: for tool use)?\]")
+
+
+def _tags_only(text: str, tag: re.Pattern[str]) -> list[re.Match[str]] | None:
+    """Every `tag` in `text` if that is all it holds, otherwise None."""
+    found = []
+    position = 0
+    while position < len(text):
+        match = tag.match(text, position)
+        if match is None:
+            return None
+        found.append(match)
+        position = match.end()
+    return found or None
+
+
+def _slash_command(text: str) -> str | None:
+    """`/name args` for a slash command's record, otherwise None."""
+    blocks = _tags_only(text, _COMMAND_TAG)
+    if blocks is None:
+        return None
+    parts = {match.group(1): match.group(2).strip() for match in blocks}
+    name = parts.get("command-name") or ""
+    if not name and parts.get("command-message"):
+        name = "/" + parts["command-message"]
+    if not name:
+        return None
+    return _one_line(f"{name} {parts.get('command-args', '')}")
+
+
+def _harness_turn(text: str) -> tuple[str, str] | None:
+    """How a `user` text Claude Code wrote itself should read in the feed.
+
+    None when it is something the person typed. Otherwise `(kind, text)` for
+    the event to show instead, with an empty kind for one to leave out.
+    """
+    if _tags_only(text, _COMMAND_OUTPUT_TAG):
+        # Printed in the terminal for whoever ran the command; the agent's
+        # reply, if there is one, says what mattered.
+        return "", ""
+    command = _slash_command(text)
+    if command:
+        return "command", command
+    shell = _SHELL_INPUT.fullmatch(text)
+    if shell:
+        return "command", _one_line(f"! {shell.group(1)}")
+    if text.startswith("<task-notification>"):
+        # Sometimes followed by a system reminder of its own, so judged by
+        # how it starts. Its summary is escaped as XML text.
+        notification = text.partition("</task-notification>")[0]
+        summary = _TASK_SUMMARY.search(notification)
+        if summary is None:
+            return "", ""
+        return "system", _one_line(html.unescape(summary.group(1)), 200)
+    if _INTERRUPTED.fullmatch(text):
+        return "system", "Interrupted"
+    return None
+
+
+def _compaction(record: dict[str, Any]) -> list[Any]:
+    """A divider where Claude Code compacted the conversation, or nothing.
+
+    Marked by its `compact_boundary` record rather than by the summary that
+    follows it: the boundary says whether it was asked for or automatic, and
+    the summary is written for the agent to carry on from, not for a reader.
+    """
+    from ..transcript import TranscriptEvent
+
+    if record.get("subtype") != "compact_boundary":
+        return []
+    metadata = record.get("compactMetadata")
+    automatic = isinstance(metadata, dict) and metadata.get("trigger") == "auto"
+    return [
+        TranscriptEvent(
+            id=str(record.get("uuid") or ""),
+            kind="compaction",
+            text=(
+                "Conversation compacted automatically"
+                if automatic
+                else "Conversation compacted"
+            ),
+            at=record.get("timestamp"),
+            sidechain=bool(record.get("isSidechain")),
+        )
+    ]
 
 
 def _result_excerpt(content: Any) -> str:
@@ -559,8 +765,9 @@ class ClaudeCode(Harness):
 
         Only `user` and `assistant` records carry conversation; the rest are
         bookkeeping (file history, modes, titles) that a reader does not want
-        to see. Thinking blocks are emitted but tagged, so the UI can offer
-        them without them dominating a small screen.
+        to see, apart from the boundary a compaction leaves. Thinking blocks
+        are emitted but tagged, so the UI can offer them without them
+        dominating a small screen.
 
         `source` is not needed: every record carries a uuid of its own.
         """
@@ -572,7 +779,15 @@ class ClaudeCode(Harness):
             return []
 
         kind = record.get("type")
+        if kind == "system":
+            return _compaction(record)
         if kind not in ("user", "assistant"):
+            return []
+        # Meta records are Claude Code talking to the model in the person's
+        # name: a skill's instructions, a system reminder, the caveat in front
+        # of a local command. The compaction summary is the same kind of
+        # thing, and its place is already marked by the boundary before it.
+        if record.get("isMeta") or record.get("isCompactSummary"):
             return []
 
         message = record.get("message")
@@ -585,19 +800,33 @@ class ClaudeCode(Harness):
         content = message.get("content")
         events: list[TranscriptEvent] = []
 
+        def said(event_id: str, text: str) -> None:
+            """A text block, or a person's prompt unless Claude Code wrote it."""
+            event_kind = "user" if kind == "user" else "assistant"
+            if kind == "user":
+                own = _harness_turn(text)
+                if own is not None:
+                    event_kind, text = own
+            if event_kind:
+                events.append(
+                    TranscriptEvent(
+                        id=event_id, kind=event_kind, text=text, at=at, sidechain=sidechain
+                    )
+                )
+
         # A plain string is what a typed prompt looks like.
         if isinstance(content, str):
             text = content.strip()
             if text:
-                events.append(
-                    TranscriptEvent(
-                        id=uuid, kind="user", text=text, at=at, sidechain=sidechain
-                    )
-                )
+                said(uuid, text)
             return events
 
         if not isinstance(content, list):
             return []
+
+        results = sum(
+            1 for block in content if isinstance(block, dict) and block.get("type") == "tool_result"
+        )
 
         for index, block in enumerate(content):
             if not isinstance(block, dict):
@@ -610,15 +839,7 @@ class ClaudeCode(Harness):
             if block_type == "text":
                 text = str(block.get("text", "")).strip()
                 if text:
-                    events.append(
-                        TranscriptEvent(
-                            id=block_id,
-                            kind="user" if kind == "user" else "assistant",
-                            text=text,
-                            at=at,
-                            sidechain=sidechain,
-                        )
-                    )
+                    said(block_id, text)
             elif block_type == "thinking":
                 text = str(block.get("thinking", "")).strip()
                 if text:
@@ -632,7 +853,20 @@ class ClaudeCode(Harness):
                 name = str(block.get("name", "tool"))
                 tool_input = block.get("input")
                 todos = _extract_todos(tool_input) if name == "TodoWrite" else None
-                text = _todo_summary(todos) if todos else _summarise_tool(name, tool_input)
+                plan = _extract_plan(tool_input) if name == "ExitPlanMode" else None
+                questions = (
+                    _extract_questions(tool_input) if name == "AskUserQuestion" else None
+                )
+                if todos:
+                    text = _todo_summary(todos)
+                elif plan:
+                    text = _plan_title(plan)
+                elif questions:
+                    # The questions' input is a list, so the generic summary
+                    # found no string in it and the row came out blank.
+                    text = _one_line(questions[0].question)
+                else:
+                    text = _summarise_tool(name, tool_input)
                 event = TranscriptEvent(
                     id=block_id,
                     kind="tool",
@@ -641,6 +875,8 @@ class ClaudeCode(Harness):
                     at=at,
                     sidechain=sidechain,
                     todos=todos,
+                    plan=plan,
+                    questions=questions,
                 )
                 _attach_diff(event, name, tool_input)
                 events.append(event)
@@ -649,10 +885,19 @@ class ClaudeCode(Harness):
                 result_content = block.get("content")
                 excerpt = _result_excerpt(result_content)
                 image = _result_image(result_content)
+                # The answers to AskUserQuestion, as Claude Code records them
+                # next to the result: the questions again, and what was
+                # picked for each. Recorded once per record, so it is only
+                # read when this is the record's one result.
+                answered = None
+                structured = record.get("toolUseResult")
+                if results == 1 and not is_error and isinstance(structured, dict):
+                    if isinstance(structured.get("answers"), dict):
+                        answered = _extract_questions(structured, structured["answers"])
                 # A successful result is usually noise; an error never is,
                 # and an image is the point even when the call itself
                 # "succeeded" with nothing to say.
-                if is_error or excerpt or image:
+                if is_error or excerpt or image or answered:
                     event = TranscriptEvent(
                         id=block_id,
                         kind="result",
@@ -660,6 +905,7 @@ class ClaudeCode(Harness):
                         ok=not is_error,
                         at=at,
                         sidechain=sidechain,
+                        questions=answered,
                     )
                     if image:
                         event.image_media_type, event.image_data = image

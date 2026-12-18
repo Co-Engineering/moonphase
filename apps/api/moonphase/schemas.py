@@ -369,6 +369,19 @@ class TodoItemOut(BaseModel):
     status: str
 
 
+class QuestionOptionOut(BaseModel):
+    label: str
+    description: str = ""
+
+
+class QuestionOut(BaseModel):
+    question: str
+    header: str = ""
+    multi_select: bool = False
+    options: list[QuestionOptionOut] = Field(default_factory=list)
+    answer: str | None = None
+
+
 class TranscriptEventOut(BaseModel):
     id: str
     kind: str
@@ -389,6 +402,8 @@ class TranscriptEventOut(BaseModel):
     image_media_type: str | None = None
     image_data: str | None = None
     todos: list[TodoItemOut] | None = None
+    plan: str | None = None
+    questions: list[QuestionOut] | None = None
 
 
 class PromptOptionOut(BaseModel):

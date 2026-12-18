@@ -1698,6 +1698,163 @@ button.linkish:hover:not(:disabled) {
   max-height: none;
 }
 
+/* A command typed at the agent's own prompt (/compact, ! git status): what
+   the person did, so it sits small and quiet rather than as a "You" bubble. */
+.feed-command {
+  margin-bottom: 8px;
+}
+
+.feed-command-chip {
+  display: inline-block;
+  max-width: 100%;
+  padding: 2px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+/* The harness's own word on something: a background task finishing, an
+   interruption. Context for what the agent does next, nothing to act on. */
+.feed-note {
+  font-size: 12px;
+  font-style: italic;
+  color: var(--text-faint);
+  margin-bottom: 8px;
+}
+
+/* Where the conversation was compacted: a rule across the feed, since
+   everything above it is only a summary to the agent from here on. */
+.feed-compaction {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 16px 0;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--text-faint);
+}
+
+.feed-compaction::before,
+.feed-compaction::after {
+  content: '';
+  flex: 1;
+  border-top: 1px dashed var(--border-strong);
+}
+
+/* A plan or a set of questions: something to read before answering, so a
+   bordered card in the same family as a diff rather than a one-line row. */
+.feed-plan,
+.feed-ask {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+  padding: 10px 12px;
+}
+
+.feed-plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.feed-plan-label,
+.feed-ask-header {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--text-faint);
+}
+
+.feed-plan-copy {
+  padding: 2px 10px;
+  font-size: 12px;
+}
+
+.feed-plan-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 4px 0;
+  background: none;
+  border: none;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.feed-plan-toggle:hover:not(:disabled) {
+  background: none;
+  color: var(--text);
+}
+
+.feed-ask-question + .feed-ask-question {
+  border-top: 1px solid var(--border);
+  margin-top: 10px;
+  padding-top: 10px;
+}
+
+.feed-ask-text {
+  color: var(--text);
+  margin: 2px 0 6px;
+}
+
+.feed-ask-options {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.feed-ask-option {
+  color: var(--text-dim);
+}
+
+.feed-ask-option::marker {
+  color: var(--text-faint);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.feed-ask-option.chosen .feed-ask-option-label {
+  color: var(--green);
+}
+
+.feed-ask-option.chosen .feed-ask-option-label::after {
+  content: ' ✓';
+}
+
+.feed-ask-option-description {
+  display: block;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.feed-ask-answer {
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.feed-ask-answer-label {
+  margin-right: 8px;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--text-faint);
+}
+
 .feed-error {
   color: var(--red);
   font-size: 12px;

@@ -59,6 +59,26 @@ to phone width, and your desktop would find its session had shrunk.
 The feed writes back into the same session, so you lose nothing but the ability to do
 something unusual.
 
+### What you see in it
+
+- **Plans.** When Claude Code finishes planning and asks to start, the plan appears as a
+  card: its first lines, **Expand plan** for the rest, and **Copy** to take the whole
+  plan as markdown. Approve or reject it with the buttons under the question, as before.
+- **Questions with options.** When Claude asks you to pick between options, the feed shows
+  each question with every option and the explanation under it. The buttons under the
+  question still do the answering; the card is there so you can read first. Once you
+  have answered, the card marks what you picked.
+- **Edits waiting for approval.** Under *Do you want to make this edit to auth.py?* you
+  see that edit's change. A diff appears only when the question names the file it
+  changes, so a question about a command never carries an unrelated, older edit.
+- **Commands you typed in the terminal** (`/compact`, `/model`, `! git status`) show as
+  small chips, and what they printed is left out. **A compaction** shows as a line across
+  the feed: above it, Claude has only a summary of the conversation to go on. Notes from
+  Claude Code itself, like a background task finishing or *Interrupted*, appear in small
+  italics.
+- **Last asked**, pinned at the top, is always the last thing you asked for. Commands,
+  notes and compactions never take its place.
+
 ## Send a photo
 
 The **+** button next to the message box opens your photo library or camera. Pick or take
