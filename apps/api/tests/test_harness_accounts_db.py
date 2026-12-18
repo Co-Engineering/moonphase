@@ -362,3 +362,40 @@ async def test_a_rotated_subscription_moves_only_with_the_old_ones_secret() -> N
             assert [tuple(r) for r in result] == [(me, new, "new-secret-456")]
     finally:
         await _remove_users(me)
+
+
+@pytest.mark.asyncio
+async def test_a_renewal_cannot_take_over_someone_elses_endpoint() -> None:
+    """Renewal runs without RLS, so the query itself must refuse what RLS
+    refuses on /subscribe. Otherwise anyone could subscribe a made-up endpoint
+    (and so know its secret), then "renew" it onto another person's real one
+    and take their phone's row over with keys it cannot decrypt."""
+    mine, theirs = _endpoint("made-up"), _endpoint("victim")
+    async with service_session() as conn:
+        me = await _push_user(conn)
+        them = await _push_user(conn)
+        await _subscribe(conn, me, mine, auth="my-secret-123")
+        await _subscribe(conn, them, theirs, auth="their-secret-456")
+    try:
+        async with service_session() as conn:
+            renewed = await queries.renew_push_subscription_privileged(
+                conn, old_endpoint=mine, old_auth="my-secret-123", endpoint=theirs,
+                p256dh="attacker-p256dh", auth="attacker-secret", user_agent=None,
+            )
+        assert not renewed
+
+        async with service_session() as conn:
+            result = await conn.execute(
+                text(
+                    "select user_id::text, endpoint, auth from push_subscriptions "
+                    "where endpoint in (:mine, :theirs) order by auth"
+                ),
+                {"mine": mine, "theirs": theirs},
+            )
+            # Both rows exactly as they were: refused means nothing changed.
+            assert [tuple(r) for r in result] == [
+                (me, mine, "my-secret-123"),
+                (them, theirs, "their-secret-456"),
+            ]
+    finally:
+        await _remove_users(me, them)

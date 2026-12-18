@@ -20,10 +20,14 @@ function subscription(endpoint: string, auth: string) {
   }
 }
 
-function worker() {
+/** `location` is where the worker was loaded from, query and all. */
+function worker(location = 'https://moonphase.example.com/sw.js') {
   const handlers: Record<string, Handler> = {}
-  const shown: Array<{ title: string; options: NotificationOptions & { renotify?: boolean } }> =
-    []
+  const shown: Array<{
+    title: string
+    options: NotificationOptions & { renotify?: boolean }
+    data: unknown
+  }> = []
   const badge = { set: vi.fn(async () => {}), clear: vi.fn(async () => {}) }
   const fetch = vi.fn(async () => new Response(null, { status: 204 }))
   const self = {
@@ -37,7 +41,7 @@ function worker() {
       // rather than after would miss it.
       showNotification: async (title: string, options: NotificationOptions) => {
         await new Promise((resolve) => setTimeout(resolve, 0))
-        shown.push({ title, options })
+        shown.push({ title, options, data: options.data })
       },
       getNotifications: async () => shown,
       pushManager: {
@@ -45,6 +49,7 @@ function worker() {
       },
     },
     navigator: { setAppBadge: badge.set, clearAppBadge: badge.clear, userAgent: 'Firefox' },
+    location: { href: location },
   }
   new Function('self', 'fetch', source)(self, fetch)
 
@@ -154,11 +159,49 @@ describe('showing a push', () => {
     expect(shown.options.body).toBe('Hello')
   })
 
+  it('lets a plan-limit warning buzz when it replaces last window’s', async () => {
+    // Its tag is the same every window. Replaced in silence, the warning
+    // for the new window would go unnoticed until the limit stopped work.
+    const shown = await worker().push({
+      title: '80% of your 5-hour limit used',
+      body: 'It resets at 17:00.',
+      kind: 'budget',
+      tag: 'moonphase-budget-5-hour',
+    })
+
+    expect(shown.options.renotify).toBe(true)
+    expect(shown.options.requireInteraction).toBe(false)
+  })
+
   it('counts the new notification on the icon', async () => {
     const sw = worker()
-    await sw.push({ title: 'api needs you', body: 'b', kind: 'awaiting_input', tag: 't1' })
+    await sw.push({
+      title: 'api needs you',
+      body: 'b',
+      kind: 'awaiting_input',
+      tag: 'moonphase-session-s1',
+      session: 's1',
+    })
 
     expect(sw.badge.set).toHaveBeenCalledWith(1)
+  })
+
+  it('counts only notifications about a session, as the app does', async () => {
+    // A plan-limit warning is nothing waiting for you, and counting it
+    // kept the badge up after every session had been dealt with.
+    const sw = worker()
+    await sw.push({ title: 'api needs you', body: 'b', kind: 'awaiting_input', session: 's1' })
+    await sw.push({ title: '80% used', body: 'b', kind: 'budget', tag: 'moonphase-budget-weekly' })
+
+    expect(sw.badge.set).toHaveBeenLastCalledWith(1)
+  })
+
+  it('clears the icon when nothing about a session is showing', async () => {
+    const sw = worker()
+    await sw.push({ title: 'Moonphase', body: 'b', kind: 'test', tag: 'moonphase-test' })
+
+    expect(sw.badge.set).not.toHaveBeenCalled()
+    expect(sw.badge.clear).toHaveBeenCalled()
   })
 })
 
@@ -201,6 +244,33 @@ describe('the browser replacing the subscription', () => {
     })
     const [, init] = sw.fetch.mock.calls[0] as unknown as [string, RequestInit]
     expect(JSON.parse(init.body as string).endpoint).toBe('https://fcm.googleapis.com/fcm/send/new')
+  })
+
+  it('renews through the API host the page named, not the page’s own origin', async () => {
+    // The app can talk to a host other than the one that served it. Asked
+    // of its own origin, the renewal was a 404 and the server kept sending
+    // to the dead address.
+    const sw = worker(
+      'https://app.example.com/sw.js?api=' + encodeURIComponent('https://api.example.com'),
+    )
+    await sw.dispatch('pushsubscriptionchange', {
+      oldSubscription: subscription('https://fcm.googleapis.com/fcm/send/old', 'old-auth'),
+      newSubscription: subscription('https://fcm.googleapis.com/fcm/send/rotated', 'new-auth'),
+    })
+
+    const [url] = sw.fetch.mock.calls[0] as unknown as [string]
+    expect(url).toBe('https://api.example.com/api/notifications/renew')
+  })
+
+  it('ignores a named host that is not a web address', async () => {
+    const sw = worker('https://app.example.com/sw.js?api=javascript%3Aalert(1)')
+    await sw.dispatch('pushsubscriptionchange', {
+      oldSubscription: subscription('https://fcm.googleapis.com/fcm/send/old', 'old-auth'),
+      newSubscription: subscription('https://fcm.googleapis.com/fcm/send/rotated', 'new-auth'),
+    })
+
+    const [url] = sw.fetch.mock.calls[0] as unknown as [string]
+    expect(url).toBe('/api/notifications/renew')
   })
 
   it('sends nothing when there is no old subscription to vouch for the new one', async () => {

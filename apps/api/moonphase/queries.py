@@ -1749,7 +1749,15 @@ async def renew_push_subscription_privileged(
 
     Keeps whose it is: the new row belongs to the owner of the old one, and
     nobody else's. False, and nothing changed, unless the old endpoint and its
-    auth secret both match a stored subscription.
+    auth secret both match a stored subscription, and the new endpoint is not
+    already someone else's.
+
+    That last check is the one RLS makes for /subscribe, and it does not apply
+    here (no sign-in, so a privileged connection). Without it, anyone could
+    subscribe a made-up endpoint, so knowing its secret, and then "renew" it
+    onto another person's real endpoint, taking that person's row over with
+    keys their phone cannot decrypt. Hence `where` on the conflict rather than
+    the plain upsert, and the old row removed only once the new one is in.
     """
     result = await conn.execute(
         text("select user_id, auth from push_subscriptions where endpoint = :e"),
@@ -1758,15 +1766,32 @@ async def renew_push_subscription_privileged(
     row = result.first()
     if row is None or not _same_push_secret(row.auth, old_auth):
         return False
-    await delete_push_subscription(conn, old_endpoint)
-    await upsert_push_subscription(
-        conn,
-        user_id=str(row.user_id),
-        endpoint=endpoint,
-        p256dh=p256dh,
-        auth=auth,
-        user_agent=user_agent,
+    claimed = await conn.execute(
+        text(
+            """
+            insert into push_subscriptions
+              (user_id, endpoint, p256dh, auth, user_agent)
+            values (cast(:user_id as uuid), :endpoint, :p256dh, :auth, :user_agent)
+            on conflict (endpoint) do update set
+              p256dh     = excluded.p256dh,
+              auth       = excluded.auth,
+              user_agent = excluded.user_agent
+            where push_subscriptions.user_id = excluded.user_id
+            returning 1
+            """
+        ),
+        {
+            "user_id": str(row.user_id),
+            "endpoint": endpoint,
+            "p256dh": p256dh,
+            "auth": auth,
+            "user_agent": user_agent,
+        },
     )
+    if claimed.first() is None:
+        return False
+    if endpoint != old_endpoint:
+        await delete_push_subscription(conn, old_endpoint)
     return True
 
 

@@ -240,4 +240,5 @@ device and always reports `subscribed: false`.
 `/renew` is for the service worker, which has no sign-in to send. It proves itself
 with the old subscription's endpoint and auth secret (`old_endpoint`, `old_auth`),
 which only that browser and the server know, and the renewed subscription stays
-with whoever owned the old one.
+with whoever owned the old one. A renewal onto an endpoint that is already someone
+else's is refused, with the same `404` as a wrong secret, and changes nothing.

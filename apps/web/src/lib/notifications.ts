@@ -1,4 +1,5 @@
 import { api, type PushStatus, type Session } from './api'
+import { currentHost } from './host'
 import { currentUserId } from './supabase'
 
 /**
@@ -114,7 +115,22 @@ function decodeKey(base64url: string): ArrayBuffer {
 }
 
 export async function registerWorker(): Promise<ServiceWorkerRegistration> {
-  return navigator.serviceWorker.register('/sw.js', { scope: '/' })
+  return navigator.serviceWorker.register(workerUrl(currentHost()), { scope: '/' })
+}
+
+/**
+ * The worker's own address, naming the API host when it is not this page's.
+ *
+ * The worker renews a subscription the browser replaced by calling the API
+ * itself (see sw.js), and it cannot read the host the page chose: that lives
+ * in the page's storage. Without this it called the page's own origin, which
+ * is a 404, or some other instance, wherever the app talks to a host it was
+ * not served from. Left off when they are the same, so the common case keeps
+ * the one address every existing install was registered with.
+ */
+export function workerUrl(host: string): string {
+  if (!host || host === window.location.origin) return '/sw.js'
+  return `/sw.js?api=${encodeURIComponent(host)}`
 }
 
 function serialise(subscription: PushSubscription) {
@@ -309,8 +325,21 @@ export async function keepSubscribed(): Promise<boolean> {
   if (status.subscribed) {
     // Turned on before the owner was remembered; it is theirs now.
     writeOwner(userId)
-    if (existing && madeWith(existing, status.public_key)) return false
+    if (existing && madeWith(existing, status.public_key)) {
+      // Registered again only so the worker learns the API host, should it
+      // have changed since (see workerUrl). The subscription is untouched.
+      await registerWorker().catch(() => undefined)
+      return false
+    }
   } else if (readOwner() !== userId) {
+    // Not this person's to keep. A subscription the browser still holds is
+    // then someone else's: whoever was signed in here before and did not
+    // use Sign out (their sign-in expired, or was ended elsewhere), so
+    // forgetDevice never ran. Left alone, their questions would go on
+    // arriving on the phone this person now uses. Ended in the browser
+    // only, since their server row is not ours to remove: the push service
+    // answers the next push to it with "gone", and the server forgets it.
+    if (existing) await existing.unsubscribe().catch(() => undefined)
     return false
   }
 
@@ -334,22 +363,44 @@ export interface NotificationData {
 /**
  * Whether a notification no longer says anything true.
  *
- * Only notifications about a session are judged; a budget warning or the
- * test push is left alone. A session that is gone, or an announcement such
- * as "finished" (the app now on screen shows the same thing), is done with.
- * A question stays until the session has moved on, and only a change
- * recorded after the push was sent counts as moving on: the session list
- * can be older than the notification, and closing a question that has only
- * just arrived because of a stale list would hide the one thing that matters.
+ * Of those not about a session, only a budget warning is left alone: it is
+ * true until its window resets. The test push has done its job once the app
+ * is open again. One with no kind at all was shown by the worker from before
+ * notifications were per session; nothing would ever replace it, so it would
+ * otherwise sit in the shade for good.
+ *
+ * About a session: one that is gone or no longer running, or an
+ * announcement such as "finished" (the app now on screen shows the same
+ * thing), is done with. A stopped session keeps the activity it last had,
+ * since nothing watches it any more, so "still awaiting input" there is a
+ * question nobody can answer. A question stays until the session has moved
+ * on, and only a change recorded after the push was sent counts as moving
+ * on: the session list can be older than the notification, and closing a
+ * question that has only just arrived because of a stale list would hide the
+ * one thing that matters.
  */
 export function isOutdated(data: NotificationData | null | undefined, sessions: Session[]): boolean {
-  if (!data?.session) return false
+  if (!data) return false
+  if (!data.session) return data.kind !== 'budget'
   const session = sessions.find((s) => s.id === data.session)
-  if (!session) return true
+  if (!session || session.state !== 'running') return true
   if (data.kind !== 'awaiting_input') return true
   if (session.activity === 'awaiting_input') return false
   if (typeof data.sentAt !== 'number' || !session.activity_at) return false
   return Date.parse(session.activity_at) > data.sentAt
+}
+
+/**
+ * Whether a notification counts towards the icon's badge: only those about
+ * a session. sw.js counts the same way (countWaiting); the two must agree or
+ * the badge changes meaning between a push and opening the app.
+ *
+ * A budget warning is not something waiting for you, and counting it kept
+ * the badge up after everything else was dealt with, with nothing that would
+ * ever close it.
+ */
+export function countsOnBadge(data: NotificationData | null | undefined): boolean {
+  return Boolean(data?.session)
 }
 
 /**
@@ -359,8 +410,9 @@ export function isOutdated(data: NotificationData | null | undefined, sessions: 
  * Opening the app used to clear the count outright, while every notification
  * stayed in the shade; the service worker then counted those again on the
  * next push, so a question answered hours ago went on adding to the badge.
- * The count is still what is in the shade (see countWaiting in sw.js), but
- * now only what is still true is left there.
+ * The count is still what is in the shade (see countsOnBadge), but now only
+ * what is still true is left there, so what it counts after this is the
+ * questions still waiting.
  */
 export async function tidyNotifications(sessions: Session[]): Promise<void> {
   try {
@@ -373,9 +425,10 @@ export async function tidyNotifications(sessions: Session[]): Promise<void> {
     const shown = await registration.getNotifications()
     let left = 0
     for (const notification of shown) {
-      if (isOutdated(notification.data as NotificationData | undefined, sessions)) {
+      const data = notification.data as NotificationData | undefined
+      if (isOutdated(data, sessions)) {
         notification.close()
-      } else {
+      } else if (countsOnBadge(data)) {
         left += 1
       }
     }

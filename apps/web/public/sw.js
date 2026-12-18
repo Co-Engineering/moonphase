@@ -35,11 +35,14 @@ self.addEventListener('push', (event) => {
         // One tag per session: its newer state replaces its older one, and
         // never another session's.
         tag: payload.tag || 'moonphase',
-        // Only a question buzzes again when it replaces something. A session
-        // that finished after its question was answered elsewhere replaces
-        // that question quietly; that is housekeeping, not news. The test
-        // push too, since a second test that stays silent proves nothing.
-        renotify: asking || payload.kind === 'test',
+        // Of a session's notifications, only a question buzzes again when it
+        // replaces something. A session that finished after its question was
+        // answered elsewhere replaces that question quietly; that is
+        // housekeeping, not news. Anything not about a session still does:
+        // a plan-limit warning comes once per window, and one replacing last
+        // window's in silence would be no warning at all; and a second test
+        // that stays silent proves nothing.
+        renotify: asking || !payload.session,
         badge: '/icon-192.png',
         icon: '/icon-192.png',
         // A question needs answering, so it should survive the screen being
@@ -84,17 +87,22 @@ function lateNote(payload, now) {
 }
 
 /**
- * How many notifications are still on screen, as the icon badge.
+ * How many notifications about a session are still on screen, as the icon
+ * badge.
  *
  * Derived from the shade rather than counted in the worker, because a service
  * worker is stopped and restarted at the browser's discretion and any total it
- * kept would be wrong by morning.
+ * kept would be wrong by morning. Only those about a session, the same rule
+ * as the app's (countsOnBadge in lib/notifications.ts): a plan-limit warning
+ * or the test push is nothing waiting for you, and counting it would keep the
+ * badge up after every session had been dealt with.
  */
 async function countWaiting() {
   if (!self.navigator || !self.navigator.setAppBadge) return
   try {
     const shown = await self.registration.getNotifications()
-    if (shown.length > 0) await self.navigator.setAppBadge(shown.length)
+    const count = shown.filter((n) => n.data && n.data.session).length
+    if (count > 0) await self.navigator.setAppBadge(count)
     else await self.navigator.clearAppBadge()
   } catch {
     // Unsupported or denied. The notification itself still arrived.
@@ -137,7 +145,7 @@ async function renewSubscription(previous, next) {
   const fresh = renewed.toJSON()
   if (!fresh.keys || !fresh.keys.p256dh || !fresh.keys.auth) return
   try {
-    await fetch('/api/notifications/renew', {
+    await fetch(`${apiBase()}/api/notifications/renew`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
@@ -152,6 +160,25 @@ async function renewSubscription(previous, next) {
   } catch {
     // Offline right now. The app re-subscribes on its next start.
   }
+}
+
+/**
+ * Where the API is: the origin this worker came from, unless the page named
+ * another when it registered the worker (workerUrl in lib/notifications.ts).
+ *
+ * The app can talk to a Moonphase host other than the one that served it,
+ * and the host it chose lives in the page's storage, which a worker cannot
+ * read. Asked of the page's own origin instead, a renewal was a 404 there,
+ * or reached another instance that had never heard of the subscription.
+ */
+function apiBase() {
+  try {
+    const named = new URL(self.location.href).searchParams.get('api')
+    if (named && /^https?:\/\//i.test(named)) return named.replace(/\/+$/, '')
+  } catch {
+    // No address to read; the origin it is.
+  }
+  return ''
 }
 
 self.addEventListener('notificationclick', (event) => {

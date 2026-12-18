@@ -19,6 +19,7 @@ import {
   isOutdated,
   keepSubscribed,
   tidyNotifications,
+  workerUrl,
 } from '../notifications'
 
 /** A server key, as the API hands it out: base64url, no padding. */
@@ -226,6 +227,34 @@ describe('keeping this device subscribed on start', () => {
     expect(api.subscribePush).not.toHaveBeenCalled()
   })
 
+  it('ends the previous person’s subscription when they left without signing out', async () => {
+    // Their sign-in expired or was ended elsewhere, so forgetDevice never
+    // ran, and their questions would go on arriving here for someone else.
+    const { state } = browser({ subscription: null })
+    await enable(KEY)
+    const theirs = state.current!
+    api.subscribePush.mockClear()
+    auth.currentUserId.mockResolvedValue('someone-else')
+    api.pushStatus.mockResolvedValue(status({ subscribed: false }))
+
+    expect(await keepSubscribed()).toBe(false)
+    expect(theirs.unsubscribe).toHaveBeenCalled()
+    // Not subscribed in their place either: they never turned it on here.
+    expect(api.subscribePush).not.toHaveBeenCalled()
+  })
+
+  it('ends a subscription nobody here is known to own that the server has not got', async () => {
+    // Turned on before the owner was remembered, by whoever that was. The
+    // server does not have it for this person, so it is not theirs to keep.
+    const { state } = browser({ subscription: 'https://fcm.googleapis.com/fcm/send/unknown' })
+    const unknown = state.current!
+    api.pushStatus.mockResolvedValue(status({ subscribed: false }))
+
+    expect(await keepSubscribed()).toBe(false)
+    expect(unknown.unsubscribe).toHaveBeenCalled()
+    expect(api.subscribePush).not.toHaveBeenCalled()
+  })
+
   it('stays off after being turned off, even with permission still granted', async () => {
     browser({ subscription: null })
     await enable(KEY)
@@ -255,6 +284,19 @@ describe('keeping this device subscribed on start', () => {
     expect(localStorage.getItem('moonphase.pushOwner')).toBe('me')
   })
 
+  it('tells the worker which API host to renew through, should it have changed', async () => {
+    browser({ subscription: 'https://fcm.googleapis.com/fcm/send/this-phone' })
+    api.pushStatus.mockResolvedValue(status({ subscribed: true }))
+    localStorage.setItem('moonphase.host', 'https://api.example.com')
+
+    await keepSubscribed()
+
+    expect(navigator.serviceWorker.register).toHaveBeenCalledWith(
+      '/sw.js?api=https%3A%2F%2Fapi.example.com',
+      { scope: '/' },
+    )
+  })
+
   it('replaces a subscription made with a key the server no longer signs with', async () => {
     const { state } = browser({
       subscription: 'https://fcm.googleapis.com/fcm/send/old-key',
@@ -278,6 +320,7 @@ describe('keeping this device subscribed on start', () => {
 const session = (over: Partial<Session> = {}): Session =>
   ({
     id: 's1',
+    state: 'running',
     activity: 'awaiting_input',
     activity_at: '2026-12-18T10:00:00Z',
     ...over,
@@ -322,25 +365,61 @@ describe('which notifications are outdated', () => {
     expect(isOutdated({ kind: 'idle', session: 's1', sentAt: SENT }, [idle])).toBe(true)
   })
 
-  it('leaves notifications that are not about a session alone', () => {
+  it('closes a question whose session was stopped with it still showing', () => {
+    // Stopping a project leaves each session's last activity as it was, and
+    // nothing watches a stopped session, so it would read "waiting" for good.
+    const stopped = session({ state: 'stopped' })
+    expect(isOutdated({ kind: 'awaiting_input', session: 's1', sentAt: SENT }, [stopped])).toBe(
+      true,
+    )
+  })
+
+  it('leaves a plan-limit warning alone, since it is true until the reset', () => {
     expect(isOutdated({ kind: 'budget', session: null }, [])).toBe(false)
+  })
+
+  it('closes the test push once the app is open again', () => {
+    expect(isOutdated({ kind: 'test', session: null }, [])).toBe(true)
+  })
+
+  it('closes one shown before notifications were per session', () => {
+    // It carries only a link. Nothing would ever replace or close it.
+    expect(isOutdated({ url: '/?project=p1&session=fix-login' }, [session()])).toBe(true)
+  })
+
+  it('leaves a notification with no data, which is none of ours, alone', () => {
     expect(isOutdated(undefined, [])).toBe(false)
   })
 })
 
 describe('tidying the shade when the app opens', () => {
-  it('closes outdated notifications and sets the count to what is left', async () => {
+  it('closes outdated notifications and counts the questions still waiting', async () => {
     const stale = { data: { kind: 'idle', session: 's1', sentAt: SENT }, close: vi.fn() }
     const waiting = { data: { kind: 'awaiting_input', session: 's2', sentAt: SENT }, close: vi.fn() }
     const budget = { data: { kind: 'budget', session: null }, close: vi.fn() }
-    const { badge } = browser({ shown: [stale, waiting, budget] })
+    const test = { data: { kind: 'test', session: null }, close: vi.fn() }
+    const { badge } = browser({ shown: [stale, waiting, budget, test] })
 
     await tidyNotifications([session({ activity: 'idle' }), session({ id: 's2' })])
 
     expect(stale.close).toHaveBeenCalled()
     expect(waiting.close).not.toHaveBeenCalled()
     expect(budget.close).not.toHaveBeenCalled()
-    expect(badge.set).toHaveBeenCalledWith(2)
+    expect(test.close).toHaveBeenCalled()
+    // The budget warning stays in the shade but is nothing waiting for you,
+    // so it does not hold the badge up.
+    expect(badge.set).toHaveBeenCalledWith(1)
+  })
+
+  it('clears the count when only a budget warning is left', async () => {
+    const budget = { data: { kind: 'budget', session: null }, close: vi.fn() }
+    const { badge } = browser({ shown: [budget] })
+
+    await tidyNotifications([])
+
+    expect(budget.close).not.toHaveBeenCalled()
+    expect(badge.set).not.toHaveBeenCalled()
+    expect(badge.clear).toHaveBeenCalled()
   })
 
   it('clears the count when nothing is left', async () => {
@@ -350,5 +429,21 @@ describe('tidying the shade when the app opens', () => {
     await tidyNotifications([session({ activity: 'idle' })])
 
     expect(badge.clear).toHaveBeenCalled()
+  })
+})
+
+/**
+ * The worker renews a subscription by calling the API itself, and cannot read
+ * the host the page chose. It used to call the page's own origin regardless.
+ */
+describe('the address the worker is registered with', () => {
+  it('names the API host when it is not the page’s own origin', () => {
+    expect(workerUrl('https://api.example.com')).toBe('/sw.js?api=https%3A%2F%2Fapi.example.com')
+  })
+
+  it('stays the plain address when the page’s origin is the API', () => {
+    // So an install served by its own instance keeps the registration it has.
+    expect(workerUrl(window.location.origin)).toBe('/sw.js')
+    expect(workerUrl('')).toBe('/sw.js')
   })
 })

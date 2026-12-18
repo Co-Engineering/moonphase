@@ -28,6 +28,10 @@ device off the list, so a phone you hand back stops showing your questions. Sign
 in on it and notifications come back on their own. Turning them off in Settings is the
 one way to keep them off.
 
+If you left without signing out (your sign-in ran out, say) and someone else signs in on
+that device, your notifications there end as soon as they open the app. They do not get
+notifications in your place: each person turns them on for themselves.
+
 ### What a notification says
 
 Each session gets its own notification, titled with the project and the session, such
@@ -38,7 +42,7 @@ the older one, and never another session's.
 | ---- | ---- | ---- |
 | Needs you (a question) | Yes | 4 hours |
 | Finished | No | 15 minutes |
-| Plan limit warning | No | Until the limit resets, at most 12 hours |
+| Plan limit warning | Yes | Until the limit resets, at most 12 hours |
 
 A question that reaches you late says so: **Was waiting 3h ago.** in front of the
 question, because the session may well still be waiting. A "finished" older than a
@@ -68,15 +72,17 @@ to. If the prompt could not be parsed into options you get a text box instead.
 
 ## What the badge means
 
-The home-screen icon carries a count of how many notifications are still unread. It is
-derived from the notification shade rather than counted in the service worker, because a
-service worker is stopped and restarted at the browser's discretion and any total it kept
-would be wrong by morning.
+The home-screen icon carries a count of the notifications about your sessions that are
+still in the shade. It is derived from the notification shade rather than counted in the
+service worker, because a service worker is stopped and restarted at the browser's
+discretion and any total it kept would be wrong by morning. A plan limit warning is not
+counted: it is not something waiting for you.
 
 Opening the app, or switching back to it, tidies the shade first. A question you have
-already answered, a "finished" you can now see in the sidebar, or anything about a
-session that has since been closed is cleared, and the count is what is left: mostly
-questions that are still waiting.
+already answered, a "finished" you can now see in the sidebar, anything about a session
+that has since been closed or stopped, and the test notification from Settings are
+cleared, and the count is what is left: the questions that are still waiting. A plan
+limit warning stays until you dismiss it.
 
 ## The feed, not the terminal
 

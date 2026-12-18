@@ -12,12 +12,13 @@ from __future__ import annotations
 
 import base64
 import contextlib
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fastapi import HTTPException
 
-from moonphase import push
+from moonphase import push, queries
 from moonphase.auth import Principal
 from moonphase.config import get_settings
 from moonphase.routers import notifications
@@ -128,6 +129,91 @@ async def test_a_renewal_without_the_right_proof_is_refused(monkeypatch) -> None
         await notifications.renew(_renewal())
 
     assert refused.value.status_code == 404
+
+
+class _Result:
+    def __init__(self, row: Any) -> None:
+        self._row = row
+
+    def first(self) -> Any:
+        return self._row
+
+
+class _Subscriptions:
+    """A push_subscriptions table, answering the statements renewal makes.
+
+    Only so the order of those statements can be checked here, where there
+    is no Postgres: a refusal must come before anything is deleted. The SQL
+    itself is tested in test_harness_accounts_db.py.
+    """
+
+    def __init__(self, rows: dict[str, tuple[str, str]]) -> None:
+        self.rows = dict(rows)  # endpoint -> (user_id, auth)
+
+    async def execute(self, statement: Any, params: dict[str, Any]) -> _Result:
+        sql = " ".join(str(statement).split())
+        if sql.startswith("select user_id, auth"):
+            row = self.rows.get(params["e"])
+            return _Result(SimpleNamespace(user_id=row[0], auth=row[1]) if row else None)
+        if sql.startswith("insert"):
+            # What `on conflict (endpoint) do update ... where` does.
+            assert "where push_subscriptions.user_id = excluded.user_id" in sql
+            held = self.rows.get(params["endpoint"])
+            if held and held[0] != params["user_id"]:
+                return _Result(None)
+            self.rows[params["endpoint"]] = (params["user_id"], params["auth"])
+            return _Result((1,))
+        if sql.startswith("delete"):
+            self.rows.pop(params["e"], None)
+            return _Result(None)
+        raise AssertionError(f"unexpected statement: {sql}")
+
+
+async def _renew_in(table: _Subscriptions, *, endpoint: str, old: str = ENDPOINT) -> bool:
+    return await queries.renew_push_subscription_privileged(
+        table,  # type: ignore[arg-type]
+        old_endpoint=old,
+        old_auth="mine-secret",
+        endpoint=endpoint,
+        p256dh="chosen-p256dh",
+        auth="chosen-auth",
+        user_agent=None,
+    )
+
+
+async def test_a_renewal_onto_someone_elses_endpoint_changes_nothing() -> None:
+    """Renewal has no sign-in and so no RLS. Anyone can subscribe a made-up
+    endpoint and so know its secret; without this check they could then
+    "renew" it onto another person's real endpoint and take that row over
+    with keys the person's phone cannot decrypt."""
+    victim = "https://fcm.googleapis.com/fcm/send/victims-phone"
+    table = _Subscriptions(
+        {ENDPOINT: ("attacker", "mine-secret"), victim: ("victim", "victims-secret")}
+    )
+
+    assert not await _renew_in(table, endpoint=victim)
+    # Refused means refused: their own made-up row is not deleted either.
+    assert table.rows == {
+        ENDPOINT: ("attacker", "mine-secret"),
+        victim: ("victim", "victims-secret"),
+    }
+
+
+async def test_a_renewal_moves_the_owners_row_to_the_new_endpoint() -> None:
+    rotated = "https://fcm.googleapis.com/fcm/send/rotated"
+    table = _Subscriptions({ENDPOINT: ("u1", "mine-secret")})
+
+    assert await _renew_in(table, endpoint=rotated)
+    assert table.rows == {rotated: ("u1", "chosen-auth")}
+
+
+async def test_a_renewal_onto_the_same_endpoint_keeps_the_row() -> None:
+    """Only the keys changed. Deleting the old endpoint after writing the
+    new one would then delete the very row just written."""
+    table = _Subscriptions({ENDPOINT: ("u1", "mine-secret")})
+
+    assert await _renew_in(table, endpoint=ENDPOINT)
+    assert table.rows == {ENDPOINT: ("u1", "chosen-auth")}
 
 
 def test_a_renewal_cannot_point_the_server_at_an_arbitrary_url() -> None:
