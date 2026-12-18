@@ -109,13 +109,7 @@ async def get_feed(
         cursor=page.cursor,
         available=page.available,
         activity=state,
-        prompt=PromptOut.model_validate(
-            {
-                "question": parsed.question,
-                "options": parsed.options,
-                "terminal_only": parsed.terminal_only,
-            }
-        )
+        prompt=PromptOut.model_validate(parsed.to_dict())
         if parsed
         else None,
     )
@@ -162,7 +156,12 @@ async def answer(
         # would land on the next prompt and approve its default. See
         # `activity.send_answer`.
         await activity.send_answer(
-            conn_ssh, ctx.container, harness, payload.key, session=session_name
+            conn_ssh,
+            ctx.container,
+            harness,
+            payload.key,
+            session=session_name,
+            label=payload.label,
         )
     except activity.NeedsTerminal as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

@@ -96,7 +96,9 @@ describe('Attention', () => {
       // The session is named in the path, not implied — answering the wrong
       // one from a list of several is the failure that matters here.
       expect(answer!.url).toContain('/projects/p1/sessions/oliver-test/answer')
-      expect(answer!.body).toEqual({ key: '1' })
+      // With the option's label, so the server can refuse if 1 means
+      // something else on screen by the time it arrives.
+      expect(answer!.body).toEqual({ key: '1', label: 'Yes' })
     })
   })
 

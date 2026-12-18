@@ -558,6 +558,11 @@ export interface Prompt {
    * would choose whatever is highlighted. Absent from older servers.
    */
   terminal_only?: boolean
+  /**
+   * What the screen says above a list picked by highlight — the warnings
+   * that go with Claude Code's folder trust question, say. Absent otherwise.
+   */
+  context?: string | null
 }
 
 export interface FeedPage {
@@ -942,10 +947,11 @@ export const api = {
     const query = params.toString()
     return request<FeedPage>(`/api/projects/${projectId}/feed${query ? `?${query}` : ''}`)
   },
-  answerFeed: (projectId: string, key: string, session?: string) =>
+  /** `label`, with a tapped option, lets the server refuse if that number means something else on screen by now. */
+  answerFeed: (projectId: string, key: string, session?: string, label?: string) =>
     request<void>(
       `/api/projects/${projectId}/feed/answer${session ? `?session=${encodeURIComponent(session)}` : ''}`,
-      { method: 'POST', body: JSON.stringify({ key }) },
+      { method: 'POST', body: JSON.stringify(label === undefined ? { key } : { key, label }) },
     ),
   /** Drops an image into the session so a message can point at it by path. */
   uploadFeedImage: (projectId: string, file: File, session?: string) => {
@@ -1154,7 +1160,12 @@ export interface Waiting {
   activity_at: string | null
   question: string
   /** Null when the pane could not be parsed into buttons. */
-  prompt: { question: string; options: PromptOption[]; terminal_only?: boolean } | null
+  prompt: {
+    question: string
+    options: PromptOption[]
+    terminal_only?: boolean
+    context?: string | null
+  } | null
   tail: string
 }
 
@@ -1162,10 +1173,15 @@ export async function attention() {
   return request<Waiting[]>('/api/attention')
 }
 
-export async function answerSession(projectId: string, session: string, key: string) {
+export async function answerSession(
+  projectId: string,
+  session: string,
+  key: string,
+  label?: string,
+) {
   return request<void>(
     `/api/projects/${projectId}/sessions/${encodeURIComponent(session)}/answer`,
-    { method: 'POST', body: JSON.stringify({ key }) },
+    { method: 'POST', body: JSON.stringify(label === undefined ? { key } : { key, label }) },
   )
 }
 

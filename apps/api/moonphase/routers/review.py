@@ -111,13 +111,7 @@ async def attention(
                         parsed.question if parsed else str(row.get("activity_detail") or "")
                     ),
                     prompt=(
-                        PromptOut.model_validate(
-                            {
-                                "question": parsed.question,
-                                "options": parsed.options,
-                                "terminal_only": parsed.terminal_only,
-                            }
-                        )
+                        PromptOut.model_validate(parsed.to_dict())
                         if parsed
                         else None
                     ),
@@ -267,6 +261,8 @@ async def answer_from_anywhere(
     keys = str(payload.get("key") or "").strip()
     if not keys:
         raise HTTPException(status_code=422, detail="Nothing to send.")
+    label = payload.get("label")
+    label = str(label)[:400] if label is not None else None
 
     session_name = sessions.sanitise_name(name)
     async with user_session(principal.claims) as conn:
@@ -290,6 +286,7 @@ async def answer_from_anywhere(
             harness_registry.get(session_harness),
             keys,
             session=session_name,
+            label=label,
         )
     except activity.NeedsTerminal as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc

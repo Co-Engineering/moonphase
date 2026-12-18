@@ -16,11 +16,13 @@ detection.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import re
 from dataclasses import dataclass, field
 from enum import StrEnum
+from typing import Any
 
 import asyncssh
 
@@ -235,6 +237,131 @@ class Prompt:
     options: list[dict[str, str]] = field(default_factory=list)
     # Only the terminal can answer it (see `ActivitySignals.arrow_key_patterns`).
     terminal_only: bool = False
+    # For a list picked by moving a highlight rather than by number (see
+    # `_parse_cursor_list`): which option is highlighted now, counted from 0.
+    # None for every other prompt.
+    cursor: int | None = None
+    # What the screen says above such a list. Claude Code's folder trust
+    # question carries its warnings there ("This folder pre-approves 1 tool
+    # permission ... Bash(ssh *)"), and answering it from a phone without
+    # them is answering blind.
+    context: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        """What a client gets: the feed, its socket, the waiting list."""
+        return {
+            "question": self.question,
+            "options": self.options,
+            "terminal_only": self.terminal_only,
+            "context": self.context or None,
+        }
+
+
+# The highlight in a list whose options carry no number: Claude Code's folder
+# trust question ("❯ No, exit" over "  Yes, I trust this folder"), checked
+# against 2.1.309. The marker takes the place of two spaces, so every option's
+# text starts in the same column.
+_CURSOR_OPTION = re.compile(r"^(\s*)❯\s+(\S.*?)\s*$")
+# What such a list's footer says, just under it.
+_CURSOR_FOOTER = re.compile(r"enter to (confirm|select)", re.IGNORECASE)
+
+
+def _parse_cursor_list(lines: list[str]) -> tuple[list[str], int, int] | None:
+    """(labels, highlighted, first line) of a list picked with the arrow keys.
+
+    Only a list directly above an "Enter to confirm" footer that is the last
+    thing on the screen. Anywhere higher up it is scrollback — the agent
+    quoting such a screen, or the trust question left behind after Claude
+    exited — and Claude Code's own permission question, which says "Esc to
+    cancel · Tab to amend" and nothing about Enter, would be read as that old
+    list: tapping its "No" sent an Enter that approved the real "1. Yes".
+
+    Claude Code's own input line also starts with ❯, and that one is no
+    choice. A label long enough to wrap continues in the column the next
+    option would start in, which reads as one more option; an answer is
+    checked against the screen after moving (see `_select_by_cursor`), so a
+    misread can make an answer refuse, never land on the wrong option.
+    """
+    filled = [index for index, line in enumerate(lines) if line.strip()]
+    if not filled or not _CURSOR_FOOTER.search(lines[filled[-1]]):
+        return None
+    footer = filled[-1]
+    end = footer - 1
+    while end >= 0 and not lines[end].strip():
+        end -= 1
+    if end < 0 or footer - end > 3:
+        return None
+    start = end
+    while start > 0 and lines[start - 1].strip():
+        start -= 1
+    block = lines[start : end + 1]
+    if any(_OPTION.match(line) or _RULE_LINE.fullmatch(line) for line in block):
+        # Numbered: a permission question, answered by its numbers as ever.
+        return None
+    marked = [i for i, line in enumerate(block) if _CURSOR_OPTION.match(line)]
+    if len(marked) != 1:
+        return None
+    column = _CURSOR_OPTION.match(block[marked[0]]).start(2)  # type: ignore[union-attr]
+    labels: list[str] = []
+    first = start
+    for i, line in enumerate(block):
+        found = _CURSOR_OPTION.match(line)
+        indent = len(line) - len(line.lstrip())
+        if not found and indent != column:
+            # Not an option: a line directly above the list at its own
+            # indent. Only what comes after it is the list.
+            labels = []
+            first = start + i + 1
+            continue
+        text = found.group(2) if found else line
+        labels.append(" ".join(text.split())[:80])
+    highlighted = marked[0] - (first - start)
+    if len(labels) < 2 or not 0 <= highlighted < len(labels):
+        return None
+    return labels, highlighted, first
+
+
+def _cursor_prompt(lines: list[str]) -> Prompt | None:
+    parsed = _parse_cursor_list(lines)
+    if parsed is None:
+        return None
+    labels, highlighted, first = parsed
+    # The screen above the list, up to the dialog's top edge — the full-width
+    # rule Claude Code draws there — and at most 30 lines: the question and
+    # its warnings, never the scrollback above the dialog.
+    top = max(0, first - 30)
+    for index in range(first - 1, top - 1, -1):
+        if _RULE_LINE.fullmatch(lines[index]):
+            top = index + 1
+            break
+    above = [
+        " ".join(line.split())
+        for line in lines[top:first]
+        # Rules and box drawing say nothing, and a long one is what made the
+        # box wider than a phone.
+        if not line.strip() or any(c.isalnum() for c in line)
+    ]
+    while above and not above[0]:
+        above.pop(0)
+    while above and not above[-1]:
+        above.pop()
+    context = "\n".join(above)
+    # The question is the sentence ending in "?" nearest the list, read across
+    # the wrapped lines — at a phone's width "Is this a project you created
+    # or one you trust?" is split over two.
+    flat = " ".join(" ".join(above).split())
+    mark = flat.rfind("?")
+    if mark != -1:
+        begin = max(flat.rfind(". ", 0, mark), flat.rfind(": ", 0, mark))
+        question = flat[begin + 2 if begin != -1 else 0 : mark + 1]
+    else:
+        question = next((line for line in reversed(above) if line), "")
+    return Prompt(
+        question=question[:200],
+        options=[{"key": str(i + 1), "label": label} for i, label in enumerate(labels)],
+        cursor=highlighted,
+        context=context[:1500],
+    )
 
 
 def parse_prompt(pane: str, signals: ActivitySignals) -> Prompt | None:
@@ -256,6 +383,10 @@ def parse_prompt(pane: str, signals: ActivitySignals) -> Prompt | None:
         return None
 
     lines = pane.splitlines()
+    if not _input_box_showing(pane):
+        listed = _cursor_prompt(lines)
+        if listed is not None:
+            return listed
     options: list[dict[str, str]] = []
     seen: set[str] = set()
     first_option_index = len(lines)
@@ -347,6 +478,67 @@ def offers(prompt: Prompt | None, key: str) -> bool:
     return any(option.get("key") == key for option in prompt.options)
 
 
+def _same_label(a: str | None, b: str | None) -> bool:
+    return " ".join((a or "").split()).casefold() == " ".join((b or "").split()).casefold()
+
+
+# How long a list's highlight gets to follow the arrow keys before the answer
+# is given up on: a redraw takes a few tens of milliseconds, a busy machine
+# longer.
+_CURSOR_SETTLE_TRIES = 8
+_CURSOR_SETTLE_SECONDS = 0.15
+
+
+async def _select_by_cursor(
+    conn: asyncssh.SSHClientConnection,
+    container: str,
+    harness: Harness,
+    prompt: Prompt,
+    key: str,
+    *,
+    session: str,
+) -> None:
+    """Pick an option of a list that has no numbers to press.
+
+    There is no key that names an option here, only arrows that move the
+    highlight and an Enter that takes whatever it is on — and in Claude
+    Code's folder trust question that is "No, exit" or trusting the folder.
+    So the highlight is moved by exactly the difference (the list wraps
+    around, so one press too many lands somewhere else entirely), the screen
+    is read again, and Enter goes only once the same list shows the chosen
+    option highlighted. Anything else — another question, a list that reads
+    differently, a highlight that did not get there — and nothing is
+    confirmed: the person is told to look at the terminal.
+    """
+    assert prompt.cursor is not None
+    target = int(key) - 1
+    wanted = [option["label"] for option in prompt.options]
+    steps = target - prompt.cursor
+    if steps:
+        await sessions.send_key_names(
+            conn, container, ["Down" if steps > 0 else "Up"] * abs(steps), session=session
+        )
+    signals = harness.activity_signals()
+    for attempt in range(_CURSOR_SETTLE_TRIES):
+        if attempt or steps:
+            await asyncio.sleep(_CURSOR_SETTLE_SECONDS)
+        pane = await sessions.capture_pane(conn, container, session=session, lines=80)
+        now = parse_prompt(pane, signals)
+        if (
+            now is not None
+            and now.cursor is not None
+            and [option["label"] for option in now.options] == wanted
+            and now.cursor == target
+        ):
+            await sessions.send_key_names(conn, container, ["Enter"], session=session)
+            return
+    raise NeedsTerminal(
+        f"The highlight in {harness.display_name}'s list did not land on "
+        f"\u201c{wanted[target]}\u201d, so nothing was confirmed. "
+        "Open the terminal to see what it is asking."
+    )
+
+
 async def send_answer(
     conn: asyncssh.SSHClientConnection,
     container: str,
@@ -354,6 +546,7 @@ async def send_answer(
     key: str,
     *,
     session: str = sessions.DEFAULT_SESSION,
+    label: str | None = None,
 ) -> None:
     """Type an answer into the session, with an Enter after it unless that
     Enter could approve something nobody saw.
@@ -383,12 +576,45 @@ async def send_answer(
 
     And nothing is typed at all into a question only the terminal can answer
     (`ActivitySignals.arrow_key_patterns`): raises `NeedsTerminal`.
+
+    A list with no numbers to press — a highlight moved with the arrow keys,
+    as in Claude Code's folder trust question — is answered by moving the
+    highlight and checking where it landed (`_select_by_cursor`); nothing
+    typed goes to it.
+
+    The pane is read first for every harness: which of these applies cannot
+    be known without it. `label`, when the client sends the option's label
+    with its number, must still be that option's label: the question on
+    screen can have changed since the person looked, and the same number
+    would then answer something else.
     """
     signals = harness.activity_signals()
     enter = True
+    pane = await sessions.capture_pane(conn, container, session=session, lines=80)
+    prompt = parse_prompt(pane, signals)
+    if label is not None and _OPTION_KEY.fullmatch(key):
+        # A tapped option. Its number answers nothing once the question has
+        # gone — typed into the input box, it would go to the agent as a
+        # message — and it answers something else if the question changed.
+        if prompt is None:
+            raise QuestionChanged(
+                f"{harness.display_name} is not asking that any more. Nothing was sent."
+            )
+        shown = next((o["label"] for o in prompt.options if o.get("key") == key), None)
+        if not _same_label(shown, label):
+            raise QuestionChanged(
+                f"{harness.display_name} is asking something else now: {prompt.question}"
+            )
+    if prompt is not None and prompt.cursor is not None:
+        if not offers(prompt, key):
+            # Whatever is typed, its Enter would take the highlighted option.
+            raise NeedsTerminal(
+                f"{harness.display_name} is waiting on a choice: {prompt.question} "
+                "Tap one of its options, or answer in the terminal."
+            )
+        await _select_by_cursor(conn, container, harness, prompt, key, session=session)
+        return
     if signals.select_submits or signals.arrow_key_patterns:
-        pane = await sessions.capture_pane(conn, container, session=session, lines=80)
-        prompt = parse_prompt(pane, signals)
         if prompt is not None and prompt.terminal_only:
             raise NeedsTerminal(
                 f"{harness.display_name} is asking something only the terminal "
@@ -409,6 +635,10 @@ async def send_answer(
 class NeedsTerminal(Exception):
     """The prompt on screen takes arrow keys, so it cannot be answered from
     the feed without guessing what Enter would pick."""
+
+
+class QuestionChanged(NeedsTerminal):
+    """The option tapped is not what that number means on screen any more."""
 
 
 def agent_name(harness: Harness | None) -> str:

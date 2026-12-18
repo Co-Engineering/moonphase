@@ -546,6 +546,28 @@ async def send_keys(
         )
 
 
+# Keys sent by name rather than as text. Only these: `send-keys` without `-l`
+# reads its arguments as key names, and a name from outside this set could be
+# a different key entirely.
+KEY_NAMES = frozenset({"Up", "Down", "Left", "Right", "Enter", "Escape", "Tab", "BSpace"})
+
+
+async def send_key_names(
+    conn: asyncssh.SSHClientConnection,
+    container: str,
+    names: list[str],
+    *,
+    session: str = DEFAULT_SESSION,
+) -> None:
+    """Press named keys in the session, in order, in one call."""
+    unknown = [name for name in names if name not in KEY_NAMES]
+    if unknown or not names:
+        raise ValueError(f"not a key Moonphase sends by name: {unknown or names}")
+    args = ["tmux", "send-keys", "-t", session, *names]
+    result = await docker_remote.exec_capture(conn, container, args, timeout=30)
+    result.check("Sending keys to tmux")
+
+
 async def capture_pane(
     conn: asyncssh.SSHClientConnection,
     container: str,

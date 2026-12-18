@@ -13,6 +13,59 @@ type Status = 'connecting' | 'attached' | 'disconnected' | 'error'
  * intervene, so `attachCustomKeyEventHandler` checks for this before letting
  * either through to the default handling.
  */
+/**
+ * The keys a phone keyboard does not have, for the row under the terminal.
+ *
+ * A question picked with the arrow keys — Claude Code's folder trust, a
+ * colour scheme, a model list — could not be answered from a phone at all:
+ * the Feed cannot always read it, and the on-screen keyboard has no arrows.
+ */
+export const KEY_ROW = [
+  { id: 'esc', label: 'Esc', title: 'Escape' },
+  { id: 'tab', label: 'Tab', title: 'Tab' },
+  { id: 'up', label: '↑', title: 'Up' },
+  { id: 'down', label: '↓', title: 'Down' },
+  { id: 'left', label: '←', title: 'Left' },
+  { id: 'right', label: '→', title: 'Right' },
+  { id: 'enter', label: '⏎', title: 'Enter' },
+  { id: 'ctrl-c', label: '^C', title: 'Ctrl+C' },
+] as const
+
+export type KeyRowKey = (typeof KEY_ROW)[number]['id']
+
+/**
+ * What a key sends. Arrows follow the terminal's cursor-key mode, as a real
+ * keyboard's do: a program that turned on application mode reads ESC O A
+ * for Up, not ESC [ A.
+ */
+export function keyRowBytes(key: KeyRowKey, applicationCursor: boolean): string {
+  const arrow = (code: string) => (applicationCursor ? `\x1bO${code}` : `\x1b[${code}`)
+  switch (key) {
+    case 'esc':
+      return '\x1b'
+    case 'tab':
+      return '\t'
+    case 'up':
+      return arrow('A')
+    case 'down':
+      return arrow('B')
+    case 'right':
+      return arrow('C')
+    case 'left':
+      return arrow('D')
+    case 'enter':
+      return '\r'
+    case 'ctrl-c':
+      return '\x03'
+  }
+}
+
+/** A phone or tablet: no hover, a finger for a pointer. */
+export const touchOnly = (): boolean =>
+  typeof window !== 'undefined' &&
+  typeof window.matchMedia === 'function' &&
+  window.matchMedia('(hover: none) and (pointer: coarse)').matches
+
 export function isShiftEnter(event: Pick<KeyboardEvent, 'key' | 'shiftKey'>): boolean {
   return event.key === 'Enter' && event.shiftKey
 }
@@ -449,6 +502,9 @@ export function ProjectTerminal({
   const readOnlyRef = useRef(readOnly)
   readOnlyRef.current = readOnly
   const refusedRef = useRef(onRefusedInput)
+  // The mount effect's "input dropped" flash, for the key row, which renders
+  // outside it: a key tapped while the socket reconnects should say so.
+  const flashDroppedRef = useRef<() => void>(() => {})
   refusedRef.current = onRefusedInput
 
   useEffect(() => {
@@ -680,6 +736,7 @@ export function ProjectTerminal({
       window.clearTimeout(dropTimer)
       dropTimer = window.setTimeout(() => setInputDropped(false), 900)
     }
+    flashDroppedRef.current = flashDropped
 
     const stopHeartbeat = () => {
       window.clearInterval(heartbeatTimer)
@@ -1207,6 +1264,37 @@ export function ProjectTerminal({
         </div>
       )}
       <div ref={hostRef} className="terminal-host" />
+      {!readOnly && touchOnly() && (
+        <div className="terminal-keys" role="toolbar" aria-label="Keys">
+          {KEY_ROW.map((key) => (
+            <button
+              key={key.id}
+              type="button"
+              title={key.title}
+              aria-label={key.title}
+              // Keeps the focus — and so the phone's keyboard — on the
+              // terminal while a key here is pressed.
+              onPointerDown={(event) => event.preventDefault()}
+              onClick={() => {
+                const term = termRef.current
+                const socket = socketRef.current
+                if (!term) return
+                if (socket?.readyState !== WebSocket.OPEN) {
+                  flashDroppedRef.current()
+                  return
+                }
+                socket.send(
+                  new TextEncoder().encode(
+                    keyRowBytes(key.id, term.modes.applicationCursorKeysMode),
+                  ),
+                )
+              }}
+            >
+              {key.label}
+            </button>
+          ))}
+        </div>
+      )}
     </div>
   )
 }

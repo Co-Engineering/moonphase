@@ -175,11 +175,7 @@ async def _stream_prompt(
                 {
                     "type": "prompt",
                     "prompt": (
-                        {
-                            "question": parsed.question,
-                            "options": parsed.options,
-                            "terminal_only": parsed.terminal_only,
-                        }
+                        parsed.to_dict()
                         if parsed
                         else None
                     ),

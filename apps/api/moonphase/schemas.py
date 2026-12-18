@@ -402,6 +402,9 @@ class PromptOut(BaseModel):
     # A question only the terminal can answer — one picked with the arrow
     # keys — so there is nothing to tap and nothing typed is sent to it.
     terminal_only: bool = False
+    # What the screen says above a list picked by highlight: the warnings
+    # that go with Claude Code's folder trust question, say.
+    context: str | None = None
 
 
 class FeedOut(BaseModel):
@@ -426,6 +429,9 @@ class AnswerIn(BaseModel):
     """
 
     key: str = Field(min_length=1, max_length=8192)
+    # The tapped option's label, sent with its number so the server can refuse
+    # when that number means something else on screen by now.
+    label: str | None = Field(default=None, max_length=400)
 
 
 class UploadOut(BaseModel):

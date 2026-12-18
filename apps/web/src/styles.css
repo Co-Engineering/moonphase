@@ -3734,3 +3734,46 @@ button.link.danger { color: var(--red); }
 .settings-subhead {
   margin: 18px 0 4px;
 }
+
+/* --- what a highlighted list's screen says above it ------------------------ */
+/* Claude Code's folder trust question: what the folder pre-approves, and that
+   yes trusts the whole repository. Kept as the terminal wrote it, scrollable
+   rather than cut, since the warning is the reason to answer no. */
+
+.feed-prompt-context {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  align-self: stretch;
+  box-sizing: border-box;
+  font: 12.5px/1.45 var(--mono);
+  color: var(--text-dim);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  margin: 6px 0 10px;
+  max-height: 14em;
+  overflow-y: auto;
+}
+
+/* --- keys a phone keyboard lacks, under the terminal ----------------------- */
+
+.terminal-keys {
+  display: flex;
+  gap: 4px;
+  padding: 6px 8px;
+  overflow-x: auto;
+  border-top: 1px solid var(--border);
+  background: var(--bg-panel);
+  flex: none;
+}
+
+/* Eight keys share the row, so all of them fit a 330px-wide phone. */
+.terminal-keys button {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 40px;
+  padding: 0 4px;
+  font: 500 15px/1 var(--mono);
+}

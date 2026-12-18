@@ -456,7 +456,7 @@ export function Feed({
   }, [message])
 
   const send = useCallback(
-    async (text: string, withAttachments: Attachment[] = []) => {
+    async (text: string, withAttachments: Attachment[] = [], label?: string) => {
       const paths = withAttachments.filter((a) => a.path).map((a) => a.path as string)
       if (!text.trim() && paths.length === 0) return
       // A path per line ahead of the message, same as pasting one in by hand —
@@ -465,7 +465,7 @@ export function Feed({
       setSending(true)
       setError(null)
       try {
-        await api.answerFeed(projectId, body, session)
+        await api.answerFeed(projectId, body, session, label)
         setMessage('')
         if (withAttachments.length) {
           revokeAttachments(withAttachments)
@@ -485,9 +485,12 @@ export function Feed({
 
   // An edit awaiting approval: show its diff with the question, so the answer
   // is made on the change rather than on a file name.
-  const pendingDiff = prompt
-    ? [...events].reverse().find((e) => e.kind === 'tool' && e.diff?.length)
-    : undefined
+  // Not under a list picked by highlight (folder trust and the like): those
+  // are never about an edit, and the newest diff would be an unrelated one.
+  const pendingDiff =
+    prompt && !prompt.context
+      ? [...events].reverse().find((e) => e.kind === 'tool' && e.diff?.length)
+      : undefined
 
   // Sidechain runs are paired with the Task call that spawned them, then a
   // stamp is inserted before a real time gap, then a run of plain tool
@@ -592,6 +595,11 @@ export function Feed({
             />
           )}
           <div className="feed-question">{prompt.question}</div>
+          {prompt.context && (
+            // The rest of what the screen says: for folder trust, what the
+            // folder pre-approves and that yes trusts the whole repository.
+            <pre className="feed-prompt-context">{prompt.context}</pre>
+          )}
           {prompt.terminal_only && (
             // Picked with the arrow keys; anything sent from here would land
             // with an Enter on whatever is highlighted, so it is refused.
@@ -608,7 +616,9 @@ export function Feed({
                     ? "This session belongs to someone else — only they can answer"
                     : undefined
                 }
-                onClick={() => (readOnly ? onRefusedInput?.() : void send(option.key))}
+                onClick={() =>
+                  readOnly ? onRefusedInput?.() : void send(option.key, [], option.label)
+                }
               >
                 <span className="feed-option-key">{option.key}</span>
                 {option.label}

@@ -359,3 +359,23 @@ describe('shellQuoteForPaste', () => {
     expect(shellQuoteForPaste("it's done.txt")).toBe(`'it'\\''s done.txt'`)
   })
 })
+
+
+describe('the key row under a phone terminal', () => {
+  it('sends the arrows in the mode the program asked for', async () => {
+    const { keyRowBytes } = await import('../Terminal')
+    expect(keyRowBytes('down', false)).toBe('\x1b[B')
+    expect(keyRowBytes('down', true)).toBe('\x1bOB')
+    expect(keyRowBytes('up', false)).toBe('\x1b[A')
+    expect(keyRowBytes('enter', false)).toBe('\r')
+    expect(keyRowBytes('esc', true)).toBe('\x1b')
+    expect(keyRowBytes('ctrl-c', false)).toBe('\x03')
+  })
+
+  it('has every key a picker or a shell needs', async () => {
+    const { KEY_ROW } = await import('../Terminal')
+    expect(KEY_ROW.map((k) => k.id)).toEqual(
+      expect.arrayContaining(['up', 'down', 'left', 'right', 'enter', 'esc', 'tab']),
+    )
+  })
+})
