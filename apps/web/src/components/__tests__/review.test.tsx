@@ -218,13 +218,13 @@ describe('Changes', () => {
     expect(screen.getByText('+new')).toBeTruthy()
   })
 
-  it('explains that a new file has nothing to compare against', async () => {
+  it('explains a new file whose lines did not come back', async () => {
     serve(() => body)
     render(<Changes projectId="p1" session="oliver-test" />)
 
     await waitFor(() => expect(screen.getByText('b.py')).toBeTruthy())
     fireEvent.click(screen.getByText('b.py'))
-    expect(screen.getByText(/nothing to compare it against/)).toBeTruthy()
+    expect(screen.getByText(/lines are not shown here/)).toBeTruthy()
   })
 
   it('reports a non-repository as a state, not an error', async () => {

@@ -14,9 +14,12 @@ than no review screen at all.
 
 from __future__ import annotations
 
+import hashlib
+import json
 import logging
+import re
 import shlex
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 
 import asyncssh
 
@@ -28,7 +31,16 @@ log = logging.getLogger(__name__)
 # push megabytes through a websocket into a phone.
 MAX_PATCH_BYTES = 400_000
 
+# New files are read on every poll to count and show their lines, so there is a
+# limit to how many, and how much of them, that can be. Past it they are still
+# listed, without their lines: an unignored build directory or a downloaded
+# dataset is not something to diff every fifteen seconds, and the view says why.
+MAX_UNTRACKED_FILES = 2_000
+MAX_UNTRACKED_BYTES = 32 * 1024 * 1024
+
 _SECTION = "###MOONPHASE-"
+_NAMES = frozenset({"ERROR", "BRANCH", "BASE", "STAT", "UNTRACKED", "CAPPED", "PATCH"})
+_COUNT = re.compile(r"[0-9]+|-")
 
 
 @dataclass
@@ -36,9 +48,11 @@ class ChangedFile:
     path: str
     added: int = 0
     removed: int = 0
-    # 'untracked' for a file git has never seen; it has no diff to show but is
-    # very much part of what changed.
+    # 'untracked' for a file git has never seen. It still has lines to show,
+    # unless there were too many new files to read them all. 'renamed' when
+    # git matched it to a file that is gone, which is then `previous_path`.
     status: str = "modified"
+    previous_path: str | None = None
 
 
 @dataclass
@@ -48,6 +62,9 @@ class Changes:
     files: list[ChangedFile] = field(default_factory=list)
     patch: str = ""
     truncated: bool = False
+    # Set when the new files were past MAX_UNTRACKED_FILES or
+    # MAX_UNTRACKED_BYTES, so they are listed without their lines.
+    untracked_capped: bool = False
     # Set when the directory is not a git repository at all, which is a normal
     # state for a scratch project and not an error.
     detail: str | None = None
@@ -59,6 +76,17 @@ class Changes:
     @property
     def removed(self) -> int:
         return sum(f.removed for f in self.files)
+
+    def fingerprint(self) -> str:
+        """A short hash of everything a client would be sent.
+
+        Taken from the finished result rather than from `git diff --raw`, which
+        names a file edited in the worktree with an all-zero hash however often
+        it changes again, so a fingerprint of that would call a fresh edit
+        "unchanged".
+        """
+        encoded = json.dumps(asdict(self), sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(encoded.encode("utf-8", "replace")).hexdigest()[:24]
 
 
 def _script(workdir: str, limit: int) -> str:
@@ -73,6 +101,9 @@ def _script(workdir: str, limit: int) -> str:
 cd {d} 2>/dev/null || {{ echo "{_SECTION}ERROR"; echo "no such directory"; exit 0; }}
 git rev-parse --is-inside-work-tree >/dev/null 2>&1 || {{
   echo "{_SECTION}ERROR"; echo "not a git repository"; exit 0; }}
+# The diff names paths from the top of the worktree whatever directory it runs
+# in, and the list of new files has to name them the same way to match up.
+cd "$(git rev-parse --show-toplevel)" 2>/dev/null || true
 
 # `git rev-parse --abbrev-ref origin/HEAD` prints "origin/HEAD" on stdout while
 # failing when the ref does not exist, which is how the base once came back as
@@ -145,16 +176,68 @@ else
 fi
 [ -n "$REF" ] || REF=$(git rev-list --max-parents=0 HEAD 2>/dev/null | tail -1)
 
+# New files only have lines to show once git knows about them, so the diff
+# runs against a scratch copy of the index with them marked as intended to be
+# added. `add -N` records the intent without hashing a byte into the object
+# store, which /workspace's sessions share: a full `add` there on every poll
+# would fill it with a copy of every draft. A copy, because the real index is
+# the agent's: what it has staged stays as it was, and a poll never holds
+# index.lock while the agent tries to commit.
+LISTED=""
+CAPPED=""
+SCRATCH=$(mktemp -d "${{TMPDIR:-/tmp}}/moonphase-changes.XXXXXX" 2>/dev/null) || SCRATCH=""
+if [ -n "$SCRATCH" ]; then
+  trap 'rm -rf "$SCRATCH"' EXIT
+  trap 'exit 1' HUP INT PIPE TERM
+  INDEX=$(git rev-parse --git-path index 2>/dev/null)
+  if [ ! -f "$INDEX" ] || cp "$INDEX" "$SCRATCH/index" 2>/dev/null; then
+    export GIT_INDEX_FILE="$SCRATCH/index"
+    # Listed before the add, which would make them known.
+    LISTED="$SCRATCH/untracked"
+    git ls-files -z --others --exclude-standard 2>/dev/null > "$LISTED"
+    COUNT=$(tr -cd '\\000' < "$LISTED" | wc -c)
+    BYTES=$(xargs -0 -r stat -c %s -- < "$LISTED" 2>/dev/null \\
+      | awk '{{ s += $1 }} END {{ printf "%d\\n", s }}')
+    # Written so that a count that did not come out as a number reads as over
+    # the limit rather than under it.
+    if [ "$COUNT" -le {MAX_UNTRACKED_FILES} ] 2>/dev/null \\
+        && [ "$BYTES" -le {MAX_UNTRACKED_BYTES} ] 2>/dev/null; then
+      # --ignore-errors: a nested repository with no commit yet fails the
+      # whole add without it, and one such directory should not cost every
+      # other new file its lines. No split index, which would write a shared
+      # index file into the repository's own git directory.
+      [ "$COUNT" -gt 0 ] && git -c core.splitIndex=false add -N -A --ignore-errors >/dev/null 2>&1
+    else
+      CAPPED="$COUNT $BYTES"
+    fi
+  fi
+fi
+
 echo "{_SECTION}BRANCH"
 git rev-parse --abbrev-ref HEAD 2>/dev/null
 echo "{_SECTION}BASE"
 echo "$BASE"
 echo "{_SECTION}STAT"
-git diff --numstat "$REF" 2>/dev/null
+# -z: paths exactly as they are, and a rename as its old and new path rather
+# than one "old => new" string that matches neither. The newline after it puts
+# the next marker on a line of its own.
+git diff -z --numstat -M "$REF" 2>/dev/null
+echo
 echo "{_SECTION}UNTRACKED"
-git ls-files --others --exclude-standard 2>/dev/null
+if [ -n "$LISTED" ]; then
+  cat "$LISTED"
+else
+  git ls-files -z --others --exclude-standard 2>/dev/null
+fi
+echo
+if [ -n "$CAPPED" ]; then
+  echo "{_SECTION}CAPPED"
+  echo "$CAPPED"
+fi
 echo "{_SECTION}PATCH"
-git diff "$REF" 2>/dev/null | head -c {limit}
+# Unquoted paths, so a file named in any language is found by the same name in
+# the patch as in the list above.
+git -c core.quotePath=false diff -M "$REF" 2>/dev/null | head -c {limit}
 """
 
 
@@ -164,53 +247,109 @@ def parse(stdout: str) -> Changes:
     Tolerant of missing sections: a repository with no commits produces some of
     them and not others, and that is a state to render rather than an error.
     """
-    changes = Changes()
-    section = ""
-    body: list[str] = []
+    sections = _sections(stdout)
+    changes = Changes(
+        branch=sections.get("BRANCH", "").strip(),
+        base=sections.get("BASE", "").strip(),
+        patch=sections.get("PATCH", ""),
+        untracked_capped="CAPPED" in sections,
+    )
+    if "ERROR" in sections:
+        changes.detail = sections["ERROR"].strip() or "Could not read the worktree."
 
-    def flush() -> None:
-        text = "\n".join(body)
-        if section == "BRANCH":
-            changes.branch = text.strip()
-        elif section == "BASE":
-            changes.base = text.strip()
-        elif section == "ERROR":
-            changes.detail = text.strip() or "Could not read the worktree."
-        elif section == "STAT":
-            for line in text.splitlines():
-                parts = line.split("\t")
-                if len(parts) != 3:
-                    continue
-                added, removed, path = parts
-                changes.files.append(
-                    ChangedFile(
-                        path=path.strip(),
-                        # Binary files report '-' rather than a count.
-                        added=int(added) if added.isdigit() else 0,
-                        removed=int(removed) if removed.isdigit() else 0,
-                        status="binary" if not added.isdigit() else "modified",
-                    )
-                )
-        elif section == "UNTRACKED":
-            for line in text.splitlines():
-                path = line.strip()
-                if path:
-                    changes.files.append(ChangedFile(path=path, status="untracked"))
-        elif section == "PATCH":
-            changes.patch = text
+    files = _numstat(sections.get("STAT", ""))
+    # ls-files names a nested repository with a trailing slash; the diff, which
+    # sees it as one entry, does not.
+    untracked = [p for p in sections.get("UNTRACKED", "").split("\0") if p]
+    new = {p.rstrip("/") for p in untracked}
+    for f in files:
+        # A rename keeps its own status even when the new name is untracked:
+        # "moved from" is the more useful thing to say about it.
+        if f.previous_path is None and f.path in new:
+            f.status = "untracked"
+    # Whatever the diff did not cover — all of them when there were too many to
+    # read — is still part of what changed, just without lines to count.
+    seen = {f.path for f in files}
+    files += [
+        ChangedFile(path=p, status="untracked") for p in untracked if p.rstrip("/") not in seen
+    ]
 
-    for line in stdout.splitlines():
-        if line.startswith(_SECTION):
-            flush()
-            section = line[len(_SECTION) :].strip()
-            body = []
-            continue
-        body.append(line)
-    flush()
-
-    changes.files.sort(key=lambda f: (f.status == "untracked", -(f.added + f.removed)))
+    files.sort(key=lambda f: (f.status == "untracked", -(f.added + f.removed)))
+    changes.files = files
     changes.truncated = len(changes.patch.encode("utf-8", "ignore")) >= MAX_PATCH_BYTES
     return changes
+
+
+def _sections(stdout: str) -> dict[str, str]:
+    """Each marker's text, exactly as it was printed.
+
+    Split on newlines and nothing else: str.splitlines also breaks on form
+    feeds and other separators a path or a patch can hold, and the paths in
+    the NUL-separated sections are passed through byte for byte. The patch
+    comes last and is taken whole, without looking inside it for markers.
+    """
+    out: dict[str, str] = {}
+    lines = stdout.split("\n")
+    name = ""
+    start = 0
+    for index, line in enumerate(lines):
+        if not line.startswith(_SECTION) or line[len(_SECTION) :] not in _NAMES:
+            continue
+        if name:
+            out[name] = "\n".join(lines[start:index])
+        name, start = line[len(_SECTION) :], index + 1
+        if name == "PATCH":
+            # The trailing newline, if any, ends the last line rather than
+            # starting another one.
+            out[name] = "\n".join(lines[start:]).removesuffix("\n")
+            return out
+    if name:
+        out[name] = "\n".join(lines[start:])
+    return out
+
+
+# The record walk follows T3 Code's parseTurnDiffFilesFromNumstat
+# (apps/server/src/checkpointing/Diffs.ts), Copyright (c) 2026 T3 Tools Inc.,
+# used under the MIT License.
+def _numstat(text: str) -> list[ChangedFile]:
+    """Files from `git diff -z --numstat`.
+
+    Each record is "added<TAB>removed<TAB>path" ending in a NUL. A rename leaves
+    the path empty and puts the old and new paths in the next two records, so
+    those are consumed with it rather than read as records of their own.
+    """
+    records = text.split("\0")
+    files: list[ChangedFile] = []
+    index = 0
+    while index < len(records):
+        added, _, rest = records[index].partition("\t")
+        removed, tab, path = rest.partition("\t")
+        index += 1
+        if not tab or not _COUNT.fullmatch(added) or not _COUNT.fullmatch(removed):
+            continue
+        previous = None
+        if not path:
+            previous = records[index] if index < len(records) else ""
+            path = records[index + 1] if index + 1 < len(records) else ""
+            index += 2
+        if not path or previous == "":
+            continue
+        # Binary files report '-' rather than a count.
+        binary = added == "-" or removed == "-"
+        if previous is not None:
+            status = "renamed"
+        else:
+            status = "binary" if binary else "modified"
+        files.append(
+            ChangedFile(
+                path=path,
+                added=0 if binary else int(added),
+                removed=0 if binary else int(removed),
+                status=status,
+                previous_path=previous,
+            )
+        )
+    return files
 
 
 async def read(

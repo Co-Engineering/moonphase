@@ -67,3 +67,15 @@ a whiteboard, a screen you cannot easily copy text from.
 
 The image lands with your next message, so Claude sees it exactly as if you had dropped
 the file into the terminal yourself and typed a note alongside it.
+
+## In your pocket
+
+While the app is in the background, or its tab is hidden, it stops asking the server for
+updates — the session list, the diff, usage — and asks once as soon as you come back, so
+what you see is current rather than as old as the time you were away. Notifications still
+arrive in the meantime, because they are pushed to the phone rather than fetched by the
+app.
+
+What the server does send is compressed, and a [Changes](reviewing-changes.md) view left
+open while the agent sits idle sends a few bytes per refresh rather than the whole diff
+again.

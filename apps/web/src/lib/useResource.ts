@@ -64,10 +64,36 @@ export function useResource<T>(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps)
 
+  // Polling stops while the page is hidden: a phone with the app in the
+  // background, or a tab nobody is looking at, was still asking every few
+  // seconds for things nobody would see, and push covers what needs saying in
+  // the meantime. Coming back asks once straight away, so what shows is not as
+  // old as the time spent away.
   useEffect(() => {
     if (!options.pollMs) return
-    const id = window.setInterval(() => void load(true), options.pollMs)
-    return () => window.clearInterval(id)
+    const every = options.pollMs
+    let id: number | undefined
+    const start = () => {
+      if (id === undefined) id = window.setInterval(() => void load(true), every)
+    }
+    const stop = () => {
+      if (id !== undefined) window.clearInterval(id)
+      id = undefined
+    }
+    const onVisibility = () => {
+      if (document.hidden) {
+        stop()
+      } else if (id === undefined) {
+        void load(true)
+        start()
+      }
+    }
+    if (!document.hidden) start()
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      stop()
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [options.pollMs, ...deps])
 

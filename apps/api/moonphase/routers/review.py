@@ -137,9 +137,16 @@ async def attention(
 async def session_changes(
     project_id: UUID,
     name: str,
+    since: str | None = Query(default=None, max_length=64),
     principal: Principal = Depends(current_principal),
 ) -> ChangesOut:
-    """What this session has done to the code, committed or not."""
+    """What this session has done to the code, committed or not.
+
+    `since` is the `version` the client already has. The worktree is read
+    either way, but when nothing has changed the answer is a marker rather than
+    the same patch again: polled every fifteen seconds, that patch can be most
+    of a phone's data for the hour the agent sits idle.
+    """
     try:
         ctx = await runtime.load_project_context(
             principal.claims, project_id, require=CAN_OBSERVE
@@ -163,20 +170,29 @@ async def session_changes(
     except SSHError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+    version = found.fingerprint()
+    if since == version:
+        return ChangesOut(version=version, unchanged=True)
     return ChangesOut(
         branch=found.branch,
         base=found.base,
         added=found.added,
         removed=found.removed,
         truncated=found.truncated,
+        untracked_capped=found.untracked_capped,
         detail=found.detail,
         patch=found.patch,
         files=[
             ChangedFileOut(
-                path=f.path, added=f.added, removed=f.removed, status=f.status
+                path=f.path,
+                added=f.added,
+                removed=f.removed,
+                status=f.status,
+                previous_path=f.previous_path,
             )
             for f in found.files
         ],
+        version=version,
     )
 
 
