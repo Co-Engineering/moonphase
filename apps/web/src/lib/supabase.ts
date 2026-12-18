@@ -51,3 +51,10 @@ export async function accessToken(): Promise<string | null> {
   const { data } = await instance.auth.getSession()
   return data.session?.access_token ?? null
 }
+
+/** Who is signed in here, read from the stored session without a request. */
+export async function currentUserId(): Promise<string | null> {
+  if (!instance) return null
+  const { data } = await instance.auth.getSession()
+  return data.session?.user.id ?? null
+}

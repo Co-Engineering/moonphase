@@ -42,7 +42,7 @@ import { ProjectTerminal } from './components/Terminal'
 import { Auth } from './routes/Auth'
 import { Connect } from './routes/Connect'
 import { Setup } from './routes/Setup'
-import { setBadge } from './lib/notifications'
+import { forgetDevice, keepSubscribed, tidyNotifications } from './lib/notifications'
 import {
   currentHost,
   fetchConfig,
@@ -170,21 +170,6 @@ export function App() {
     }
   }, [config])
 
-  // Above every early return: a hook placed after one runs on some renders and
-  // not others, and React tears the whole tree down when the count changes —
-  // which shows up as a blank window with the error only in the console.
-  // Opening the app is the acknowledgement: whatever was waiting has now been
-  // seen, so the icon should stop claiming otherwise.
-  useEffect(() => {
-    if (!session) return
-    void setBadge(0)
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') void setBadge(0)
-    }
-    document.addEventListener('visibilitychange', onVisible)
-    return () => document.removeEventListener('visibilitychange', onVisible)
-  }, [session])
-
   if (!config) {
     if (reconnecting) {
       return (
@@ -233,6 +218,16 @@ export function App() {
   return (
     <Shell email={session.user.email ?? ''} />
   )
+}
+
+/**
+ * Sign out, after taking this device off the push list: a signed-out phone
+ * used to go on receiving its last user's questions. In that order because
+ * removing the subscription is an API call, which needs the sign-in.
+ */
+async function signOut(): Promise<void> {
+  await forgetDevice()
+  await client().auth.signOut()
 }
 
 type ShareTarget = { kind: 'servers' | 'projects'; id: string; name: string }
@@ -345,6 +340,36 @@ function Shell({ email }: { email: string }) {
     }
     previousActivityRef.current = current
   }, [sessions.data])
+
+  // Opening the app, or coming back to it, tidies the notification shade:
+  // notifications for sessions that have moved on are closed and the icon's
+  // count is recomputed from what is left (see tidyNotifications). Only ever
+  // with a list fetched after that moment, never the one from before the app
+  // was put away, which can be older than the notifications it would judge.
+  const tidyPending = useRef(true)
+  const reloadSessions = sessions.reload
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return
+      tidyPending.current = true
+      void reloadSessions(true)
+    }
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+  }, [reloadSessions])
+  useEffect(() => {
+    if (!sessions.data || !tidyPending.current) return
+    tidyPending.current = false
+    void tidyNotifications(sessions.data)
+  }, [sessions.data])
+
+  // Where notification permission is already granted, keep this device
+  // subscribed: a subscription the browser replaced or the server forgot is
+  // renewed on start, rather than notifications just stopping until someone
+  // thinks to look in Settings.
+  useEffect(() => {
+    void keepSubscribed().catch(() => undefined)
+  }, [])
 
   const reloadAll = useCallback(() => {
     void servers.reload(true)
@@ -781,7 +806,7 @@ function Shell({ email }: { email: string }) {
           <button className="ghost" onClick={() => setShowSettings(true)} title="Settings">
             Settings
           </button>
-          <button className="ghost" onClick={() => void client().auth.signOut()}>
+          <button className="ghost" onClick={() => void signOut()}>
             Sign out
           </button>
           <button

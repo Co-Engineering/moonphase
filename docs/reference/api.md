@@ -226,7 +226,18 @@ certificate.
 
 | Method | Path | Purpose |
 | ------ | ---- | ------- |
-| `GET` | `/api/notifications` | Whether push is configured, and whether you are subscribed |
+| `GET` | `/api/notifications` | Whether push is configured, and the key a browser subscribes with |
+| `POST` | `/api/notifications/status` | Whether one device is subscribed, named by its push endpoint |
 | `POST` | `/api/notifications/subscribe` | Register a device |
 | `POST` | `/api/notifications/unsubscribe` | Remove one |
+| `POST` | `/api/notifications/renew` | Swap in a subscription the browser replaced — unauthenticated |
 | `POST` | `/api/notifications/test` | Send yourself one |
+
+Push is per device, so the status names one: `{"endpoint": …}` with that browser's
+own push endpoint, or `null` when it holds no subscription. The plain `GET` names no
+device and always reports `subscribed: false`.
+
+`/renew` is for the service worker, which has no sign-in to send. It proves itself
+with the old subscription's endpoint and auth secret (`old_endpoint`, `old_auth`),
+which only that browser and the server know, and the renewed subscription stays
+with whoever owned the old one.

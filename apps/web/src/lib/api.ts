@@ -507,6 +507,7 @@ export type ActivityState =
 export interface PushStatus {
   configured: boolean
   public_key: string | null
+  /** Whether the device that asked is subscribed. Never "any of yours". */
   subscribed: boolean
 }
 
@@ -922,7 +923,13 @@ export const api = {
   githubRepos: () => request<GitHubRepo[]>('/api/profile/github/repos'),
 
   // --- notifications --------------------------------------------------------
-  pushStatus: () => request<PushStatus>('/api/notifications'),
+  /** Push is per device, so the device names itself by its own endpoint (null
+   *  when the browser holds no subscription). In the body, not the URL. */
+  pushStatus: (endpoint: string | null) =>
+    request<PushStatus>('/api/notifications/status', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint }),
+    }),
   subscribePush: (input: PushSubscriptionInput) =>
     request<PushStatus>('/api/notifications/subscribe', {
       method: 'POST',

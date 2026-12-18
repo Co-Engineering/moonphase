@@ -22,6 +22,29 @@ Notifications go to the person who owns the session and nobody else. Someone wat
 colleague's agent cannot answer its questions — it runs on the colleague's account — so
 waking them would be noise, and the useful signal drowns quickly.
 
+Turn it on **on each device** you want notified: a phone and a tablet are separate, and
+the switch in Settings shows only the device you are holding. Signing out takes that
+device off the list, so a phone you hand back stops showing your questions. Sign back
+in on it and notifications come back on their own. Turning them off in Settings is the
+one way to keep them off.
+
+### What a notification says
+
+Each session gets its own notification, titled with the project and the session, such
+as **landing-page · fix-login needs you**. A newer one about the same session replaces
+the older one, and never another session's.
+
+| Kind | Buzzes again when it replaces an older one | Delivered to a phone that was offline for up to |
+| ---- | ---- | ---- |
+| Needs you (a question) | Yes | 4 hours |
+| Finished | No | 15 minutes |
+| Plan limit warning | No | Until the limit resets, at most 12 hours |
+
+A question that reaches you late says so: **Was waiting 3h ago.** in front of the
+question, because the session may well still be waiting. A "finished" older than a
+quarter of an hour is dropped, since by then you would rather open the app than be
+told.
+
 ## Answer without opening anything
 
 Tapping the notification lands you on the home screen, where the waiting question is
@@ -49,6 +72,11 @@ The home-screen icon carries a count of how many notifications are still unread.
 derived from the notification shade rather than counted in the service worker, because a
 service worker is stopped and restarted at the browser's discretion and any total it kept
 would be wrong by morning.
+
+Opening the app, or switching back to it, tidies the shade first. A question you have
+already answered, a "finished" you can now see in the sidebar, or anything about a
+session that has since been closed is cleared, and the count is what is left: mostly
+questions that are still waiting.
 
 ## The feed, not the terminal
 

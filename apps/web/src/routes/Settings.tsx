@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  deviceStatus,
   disable as disablePush,
   enable as enablePush,
   isApplePhone,
@@ -1692,7 +1693,8 @@ function NotificationsPanel({ run }: { run: Runner }) {
 
   const load = useCallback(async () => {
     try {
-      setStatus(await api.pushStatus())
+      // This device's own status: the button below is "on this device".
+      setStatus(await deviceStatus())
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     }

@@ -12,7 +12,7 @@ import pytest
 from sqlalchemy import text
 
 from moonphase import queries
-from moonphase.db import service_session
+from moonphase.db import service_session, user_session
 
 
 async def _org(conn) -> uuid.UUID:
@@ -267,3 +267,98 @@ async def test_only_signed_in_claude_subscriptions_are_offered_for_asking() -> N
             assert offered[row["id"]]["read_at"] is None
         finally:
             await _cleanup(conn, org_id)
+
+
+# --- push subscriptions, one device at a time (see routers/notifications) ------
+
+
+async def _push_user(conn) -> str:
+    user_id = str(uuid.uuid4())
+    await conn.execute(
+        text(
+            """
+            insert into auth.users
+              (id, instance_id, aud, role, email, encrypted_password,
+               email_confirmed_at, created_at, updated_at)
+            values
+              (cast(:id as uuid), '00000000-0000-0000-0000-000000000000',
+               'authenticated', 'authenticated', :email, 'x', now(), now(), now())
+            """
+        ),
+        {"id": user_id, "email": f"push-{user_id[:8]}@example.com"},
+    )
+    return user_id
+
+
+async def _remove_users(*user_ids: str) -> None:
+    # Subscriptions go with their user (on delete cascade).
+    async with service_session() as conn:
+        for user_id in user_ids:
+            await conn.execute(
+                text("delete from auth.users where id = cast(:id as uuid)"), {"id": user_id}
+            )
+
+
+def _endpoint(name: str) -> str:
+    return f"https://fcm.googleapis.com/fcm/send/{name}-{uuid.uuid4().hex}"
+
+
+async def _subscribe(conn, user_id: str, endpoint: str, auth: str = "auth-secret-1") -> None:
+    await queries.upsert_push_subscription(
+        conn, user_id=user_id, endpoint=endpoint, p256dh="p256dh-key", auth=auth,
+        user_agent=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_push_status_is_about_the_device_asking_not_the_person() -> None:
+    """A second phone used to be told it was subscribed because the first
+    one was, and could never turn itself on."""
+    phone, second_phone, theirs = _endpoint("phone"), _endpoint("second"), _endpoint("theirs")
+    async with service_session() as conn:
+        me = await _push_user(conn)
+        them = await _push_user(conn)
+        await _subscribe(conn, me, phone)
+        await _subscribe(conn, them, theirs)
+    try:
+        async with user_session({"sub": me, "role": "authenticated"}) as conn:
+            assert await queries.has_push_subscription(conn, phone)
+            assert not await queries.has_push_subscription(conn, second_phone)
+            assert not await queries.has_push_subscription(conn, None)
+            # Someone else's device is not mine to report on, even by name.
+            assert not await queries.has_push_subscription(conn, theirs)
+    finally:
+        await _remove_users(me, them)
+
+
+@pytest.mark.asyncio
+async def test_a_rotated_subscription_moves_only_with_the_old_ones_secret() -> None:
+    """The service worker renews without a sign-in, so the old endpoint and
+    its auth secret are the proof, and the new endpoint stays the owner's."""
+    old, new = _endpoint("old"), _endpoint("new")
+    async with service_session() as conn:
+        me = await _push_user(conn)
+        await _subscribe(conn, me, old, auth="old-secret-123")
+    try:
+        async with service_session() as conn:
+
+            async def renew(secret: str) -> bool:
+                return await queries.renew_push_subscription_privileged(
+                    conn, old_endpoint=old, old_auth=secret, endpoint=new,
+                    p256dh="new-p256dh", auth="new-secret-456", user_agent="Firefox",
+                )
+
+            assert not await renew("wrong-secret-0")
+            # Padding is spelling, not a different secret.
+            assert await renew("old-secret-123=")
+
+            result = await conn.execute(
+                text(
+                    "select user_id::text, endpoint, auth from push_subscriptions "
+                    "where endpoint in (:old, :new)"
+                ),
+                {"old": old, "new": new},
+            )
+            assert [tuple(r) for r in result] == [(me, new, "new-secret-456")]
+    finally:
+        await _remove_users(me)

@@ -558,6 +558,11 @@ class SessionMonitor:
 
         subscriptions = await _subscriptions_for_session(conn, user_id)
         when = resets_at.strftime("%H:%M") if hasattr(resets_at, "strftime") else ""
+        # Worth delivering to a phone that is offline right now for as long
+        # as the warning is still true, which is until the window resets.
+        delivery = push.delivery_until(
+            resets_at if isinstance(resets_at, datetime) else None, datetime.now(UTC)
+        )
         for sub in subscriptions:
             await push.send(
                 push.Subscription(
@@ -570,6 +575,7 @@ class SessionMonitor:
                 kind="budget",
                 url="/",
                 tag=f"moonphase-budget-{label}",
+                delivery=delivery,
             )
 
     async def sweep_resources(self) -> int:
@@ -924,6 +930,7 @@ class SessionMonitor:
             snapshot.detail,
             str(row["name"]),
             harness=harness_registry.get(str(row["harness"])),
+            session=_session_label(row),
         )
         if message is None:
             return
@@ -966,6 +973,7 @@ class SessionMonitor:
         async with service_session() as conn:
             subscriptions = await _subscriptions_for_session(conn, row.get("user_id"))
 
+        session_id = str(row["session_id"])
         dead: list[str] = []
         for sub in subscriptions:
             result = await push.send(
@@ -982,8 +990,15 @@ class SessionMonitor:
                 url=(
                     f"/?project={row['id']}&session={row['tmux_session']}"
                 ),
-                # Collapse repeats for the same project rather than stacking.
-                tag=f"moonphase-{row['id']}",
+                # One per session, so a session's newer state replaces its
+                # older one rather than stacking. It used to be one per
+                # project, so session B finishing replaced session A's
+                # question, and tapping it opened B while A sat waiting.
+                tag=f"moonphase-session-{session_id}",
+                session=session_id,
+                # The same idea one step earlier: a push still held for an
+                # offline phone is replaced by the session's newer one.
+                topic=push.topic_for(f"session:{session_id}"),
             )
             if not result.alive:
                 dead.append(sub["endpoint"])
@@ -1018,7 +1033,7 @@ async def _running_projects(conn: Any) -> list[dict[str, Any]]:
                    -- notified about and resumed as what it actually runs.
                    s.harness,
                    p.status::text as project_status, p.status_detail,
-                   s.id as session_id, s.tmux_session, s.user_id,
+                   s.id as session_id, s.tmux_session, s.display_name, s.user_id,
                    s.harness_credential_id as session_account_id,
                    s.home_dir, s.workdir,
                    s.transcript_path, s.usage_cursors,
@@ -1066,6 +1081,11 @@ async def _touch_checked(conn: Any, session_id: Any) -> None:
         text("update project_sessions set checked_at = now() where id = :id"),
         {"id": session_id},
     )
+
+
+def _session_label(row: dict[str, Any]) -> str | None:
+    """What the app calls this session: its display name, else its tmux name."""
+    return row.get("display_name") or row.get("tmux_session") or None
 
 
 async def _subscriptions_for_session(conn: Any, user_id: Any) -> list[dict[str, Any]]:

@@ -12,6 +12,7 @@ Two conventions worth knowing before reading:
 
 from __future__ import annotations
 
+import hmac
 import json
 import re
 from typing import Any
@@ -1700,11 +1701,73 @@ async def list_own_push_subscriptions(conn: AsyncConnection) -> list[dict[str, A
     return [_row_to_dict(r) for r in result]
 
 
-async def has_push_subscription(conn: AsyncConnection) -> bool:
+async def has_push_subscription(conn: AsyncConnection, endpoint: str | None) -> bool:
+    """Whether the caller has subscribed the device with this endpoint.
+
+    Per device, not per person: answering "any device" told a second phone
+    it was already subscribed, so it offered only "Turn off" and could never
+    turn itself on. No endpoint means the browser holds no subscription, so
+    there is nothing of this device's to find.
+    """
+    if not endpoint:
+        return False
     result = await conn.execute(
-        text("select 1 from push_subscriptions where user_id = auth.uid() limit 1")
+        text(
+            "select 1 from push_subscriptions "
+            "where user_id = auth.uid() and endpoint = :e limit 1"
+        ),
+        {"e": endpoint},
     )
     return result.first() is not None
+
+
+def _same_push_secret(stored: str, offered: str) -> bool:
+    """Compare two auth secrets as bytes, whatever base64 flavour each is in.
+
+    Browsers hand out URL-safe base64 without padding, but nothing promises
+    every one does, and a mismatch in spelling alone must not refuse a real
+    renewal.
+    """
+
+    def norm(value: str) -> bytes:
+        return value.strip().rstrip("=").replace("+", "-").replace("/", "_").encode()
+
+    return hmac.compare_digest(norm(stored), norm(offered))
+
+
+async def renew_push_subscription_privileged(
+    conn: AsyncConnection,
+    *,
+    old_endpoint: str,
+    old_auth: str,
+    endpoint: str,
+    p256dh: str,
+    auth: str,
+    user_agent: str | None,
+) -> bool:
+    """Move a subscription the browser replaced onto its new endpoint.
+
+    Keeps whose it is: the new row belongs to the owner of the old one, and
+    nobody else's. False, and nothing changed, unless the old endpoint and its
+    auth secret both match a stored subscription.
+    """
+    result = await conn.execute(
+        text("select user_id, auth from push_subscriptions where endpoint = :e"),
+        {"e": old_endpoint},
+    )
+    row = result.first()
+    if row is None or not _same_push_secret(row.auth, old_auth):
+        return False
+    await delete_push_subscription(conn, old_endpoint)
+    await upsert_push_subscription(
+        conn,
+        user_id=str(row.user_id),
+        endpoint=endpoint,
+        p256dh=p256dh,
+        auth=auth,
+        user_agent=user_agent,
+    )
+    return True
 
 
 # ---------------------------------------------------------------------------
