@@ -14,7 +14,7 @@ and tell them to register"* works in that order.
 
 This is the part people expect to work differently, so it is worth stating plainly:
 
-**Sharing a project never shares the Claude subscription behind it.**
+**Moonphase never starts your session on somebody else's Claude subscription.**
 
 A session belongs to one person. A project can hold several. You drive your own and may
 watch anyone's.
@@ -25,16 +25,47 @@ Each session gets:
 - its own **git worktree**, on branch `moonphase/<session>`
 
 So two people work the same repository without their agents overwriting each other,
-merging is ordinary git, and commits carry the right author. Nobody's work ever runs on
-somebody else's account.
+merging is ordinary git, and commits carry the right author. Moonphase never runs anyone's
+work on somebody else's account.
 
-Someone else's session is read-only for you, and the interface says so rather than
-swallowing your keystrokes:
+In Moonphase, someone else's session is read-only for you, and the interface says so
+rather than swallowing your keystrokes:
 
 > **Read-only** — this is *alice*'s session. It runs on their Claude account, so only
 > they can type into it. You can watch it live.
 >
 > **[Start my own session]**
+
+That refusal comes from Moonphase. Inside the container there is no wall that enforces
+it, as the next section explains.
+
+## What a shared project does not separate
+
+!!! danger "Everyone who can use a project can reach every session in it"
+    All sessions in a project run in one container as the same Linux user, `dev`, and
+    that user has passwordless `sudo`. They also share one tmux server and one network.
+
+    So anyone who can use the project (its owner, a member of the organization it
+    belongs to, or someone given **Can use**), and any agent running in it, can:
+
+    - read every other session's `HOME`, including the Claude or Google sign-in, the
+      API keys and the GitHub token stored there
+    - type into another person's session with `tmux send-keys`. Their agent receives it
+      as if they had typed it, and acts on their account.
+    - reach anything another session is serving, such as a dev server or a database on
+      `localhost`
+
+    The separate `HOME`s stop sessions from overwriting each other's settings, history
+    and git identity. They do not stop anyone from reading them, and file permissions
+    cannot change that while every session is the same user with `sudo`.
+
+**Put people who must not share credentials in separate projects.** Each project is a
+container of its own, with its own files, processes and tmux server. Share a project
+only with people you would trust with your Claude account, and keep in mind that
+anything you give one session, every session in that project can read.
+
+People with **Can view** only watch. Moonphase gives them no way to type into the
+container, so this does not apply to them.
 
 ## A project on a lent server is theirs
 

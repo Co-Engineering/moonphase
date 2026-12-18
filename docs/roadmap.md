@@ -79,8 +79,9 @@ Moving a session onto a server is only comfortable if you can find out what it
 did while you were not looking.
 
 - [x] **Sharing.** Servers and projects, by email, as viewer or collaborator,
-      with sessions staying individual — nobody's work runs on anyone else's
-      account.
+      with sessions staying individual — Moonphase runs nobody's work on anyone
+      else's account. Individual is not private, though: see the known issue
+      about sessions sharing one user.
 - [x] **Answer from anywhere.** Every waiting question, with its options
       already parsed, on the home screen and from the notification.
 - [x] **Changes.** A diff of everything a session touched since it branched,
@@ -145,6 +146,12 @@ for someone to decide the project should carry one.
 
 ## Known issues
 
+- **Sessions in one project share a user.** Every session runs as `dev` with
+  passwordless `sudo`, on one tmux server and one network, so anyone who can
+  use a project, and any agent in it, can read the other sessions' credentials
+  and type into them. Separate projects are the boundary between people today.
+  A user or a container per person is a product decision still to be made. See
+  [sharing](guides/sharing.md#what-a-shared-project-does-not-separate).
 - **Container images are large** (~1.5 GB). A slimmer base and a shared layer
   cache per server would help.
 - **No resource limits by default.** `cpus` and `memory` are plumbed through

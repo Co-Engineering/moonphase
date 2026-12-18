@@ -60,7 +60,7 @@ Moonphase is mostly about solving:
 
 [<strong>Previews that actually work</strong><span>A window whose network is inside the container, so an app calling its own API just works.</span>](guides/previews.md)
 
-[<strong>Real sharing</strong><span>Lend a server or a project. Sessions stay individual — nobody works on your account.</span>](guides/sharing.md)
+[<strong>Real sharing</strong><span>Lend a server or a project. Each session runs on its own person's account, in a container everyone in the project shares.</span>](guides/sharing.md)
 
 [<strong>Usage you can act on</strong><span>Tokens and spend counted from the harness's own transcripts, with limits and alerts.</span>](guides/usage-and-limits.md)
 

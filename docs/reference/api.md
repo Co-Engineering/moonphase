@@ -23,11 +23,20 @@ The tables below are a map, not a substitute.
 
 ## Authentication
 
-Every route except `/api/health` and `/api/config` requires a GoTrue access token:
+Every route requires a GoTrue access token:
 
 ```bash
 curl -H "Authorization: Bearer $TOKEN" https://moonphase.example/api/servers
 ```
+
+The exceptions are what a client or the proxy needs before anyone has signed in:
+`/api/health`, `/api/config`, `GET /api/setup`, `/api/setup/signup-allowed`,
+`/api/setup/tls-allowed`, `GET /api/setup/methods`, the OpenAPI schema and its
+viewers, and the web app's own files. `/api/profile/github/available` is open too; it
+says only whether GitHub's device flow is configured. WebSockets take a single-use
+ticket instead of the token ([below](#sessions)). The test suite walks every route
+and fails on any that is not on that list and asks for neither, so a new route
+cannot become public by accident.
 
 The token's claims are pushed into Postgres for the duration of the request, and
 row-level security decides what you can see. A route that forgets to filter returns an
@@ -94,11 +103,11 @@ since query parameters land in proxy access logs. Mint one first with
 ws(s)://<host>/ws/projects/{project_id}/terminal?session=<name>&ticket=<ticket>
 ```
 
-`token=<jwt>` still works as a fallback for a client that has not switched to
-tickets, and is what the feed and preview sockets below still use:
+The feed and preview sockets take a ticket the same way. A raw `token=<jwt>` is
+no longer accepted on any socket:
 
 ```text
-ws(s)://<host>/ws/projects/{project_id}/feed?session=<name>&token=<jwt>
+ws(s)://<host>/ws/projects/{project_id}/feed?session=<name>&ticket=<ticket>
 ```
 
 ## MCP server OAuth
@@ -151,7 +160,7 @@ Only in sessions you own — they commit as the session's git identity.
 The proxy itself is a WebSocket, one per connection the app accepts:
 
 ```text
-ws(s)://<host>/ws/projects/{project_id}/preview/socks?token=<jwt>
+ws(s)://<host>/ws/projects/{project_id}/preview/socks?ticket=<ticket>
 ```
 
 It carries a SOCKS5 conversation that terminates inside the container. The app

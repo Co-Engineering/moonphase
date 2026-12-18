@@ -33,7 +33,9 @@ terminals over WebSocket; they hold no secrets and no state worth keeping.
 
 A detached `tmux` session per project is the single source of truth; clients attach and
 detach freely and the session never notices. Sessions are individual — each has its own
-`HOME`, its own credentials and its own git worktree.
+`HOME`, its own credentials and its own git worktree. Individual is not private: every
+session in a project runs as the same user, so the people in a project can reach each
+other's sessions ([security model](security.md#boundaries)).
 
 [The session model in full →](sessions.md)
 
