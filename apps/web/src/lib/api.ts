@@ -5,10 +5,22 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /**
+     * Set when the server refused in a way the person can overrule, such as
+     * closing a session whose uncommitted work cannot be kept. `info` carries
+     * the rest of what it said, for the question that follows.
+     */
+    readonly code?: string,
+    readonly info?: Record<string, unknown>,
   ) {
     super(message)
     this.name = 'ApiError'
   }
+}
+
+/** The code of a refusal the person can overrule, if that is what `err` is. */
+export function refusalCode(err: unknown): string | undefined {
+  return err instanceof ApiError && err.status === 409 ? err.code : undefined
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -38,6 +50,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     // FastAPI puts the message in `detail`, but validation errors make it an
     // array of objects — flatten so the UI always has a string to show.
     const detail = body?.detail
+    // A refusal the person can overrule comes as an object with a code.
+    if (detail && typeof detail === 'object' && typeof detail.message === 'string') {
+      throw new ApiError(response.status, detail.message, detail.code, detail)
+    }
     const message =
       typeof detail === 'string'
         ? detail
@@ -147,6 +163,24 @@ export interface LeftoverSession {
 export interface Leftovers {
   sessions: LeftoverSession[]
   total_bytes: number
+}
+
+export interface LeftoversCleaned {
+  removed: string[]
+  freed_bytes: number
+  /** Not deleted, because their uncommitted work could not be saved first. */
+  kept: { name: string; reason: string }[]
+  /** Deleted after their uncommitted work went into a hidden snapshot. */
+  saved: string[]
+}
+
+/** What a session's checkout holds that is not committed. */
+export interface Uncommitted {
+  files: number
+  bytes: number
+  /** Above this, closing cannot keep it in a hidden snapshot. */
+  limit_bytes: number
+  too_big: boolean
 }
 
 export interface ServerResources {
@@ -729,15 +763,29 @@ export const api = {
   /** Directories of sessions that no longer exist. Scans the disk, so slow. */
   leftovers: (projectId: string) =>
     request<Leftovers>(`/api/projects/${projectId}/leftovers`),
-  cleanLeftovers: (projectId: string, names: string[]) =>
-    request<{ removed: string[]; freed_bytes: number }>(
-      `/api/projects/${projectId}/leftovers/clean`,
-      { method: 'POST', body: JSON.stringify({ names }) },
-    ),
-  deleteSession: (projectId: string, name: string) =>
-    request<void>(`/api/projects/${projectId}/sessions/${encodeURIComponent(name)}`, {
-      method: 'DELETE',
+  /**
+   * Folders whose uncommitted work cannot be saved first are kept, and listed
+   * with why, unless `force`.
+   */
+  cleanLeftovers: (projectId: string, names: string[], force = false) =>
+    request<LeftoversCleaned>(`/api/projects/${projectId}/leftovers/clean`, {
+      method: 'POST',
+      body: JSON.stringify({ names, force }),
     }),
+  /**
+   * Refused with a 409 carrying a `code` when its uncommitted work cannot be
+   * kept; `force` closes it anyway, once the person has been told.
+   */
+  deleteSession: (projectId: string, name: string, force = false) =>
+    request<void>(
+      `/api/projects/${projectId}/sessions/${encodeURIComponent(name)}${force ? '?force=true' : ''}`,
+      { method: 'DELETE' },
+    ),
+  /** What closing it would keep in a hidden snapshot, for the confirmation. */
+  sessionUncommitted: (projectId: string, name: string) =>
+    request<Uncommitted>(
+      `/api/projects/${projectId}/sessions/${encodeURIComponent(name)}/uncommitted`,
+    ),
   /** The display name only — tmux_session, its worktree and its branch stay put. */
   renameSession: (projectId: string, name: string, displayName: string) =>
     request<Session>(
@@ -1260,13 +1308,18 @@ export async function saveCheckpoint(projectId: string, session: string, label?:
   )
 }
 
+/**
+ * Refused with a 409 coded `agent_working` while the agent is working; `force`
+ * goes back anyway.
+ */
 export async function restoreCheckpoint(
   projectId: string,
   session: string,
   checkpoint: string,
+  force = false,
 ) {
   return request<Checkpoints>(
-    `/api/projects/${projectId}/sessions/${encodeURIComponent(session)}/checkpoints/${checkpoint}/restore`,
+    `/api/projects/${projectId}/sessions/${encodeURIComponent(session)}/checkpoints/${checkpoint}/restore${force ? '?force=true' : ''}`,
     { method: 'POST' },
   )
 }

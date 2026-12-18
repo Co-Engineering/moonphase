@@ -3,7 +3,7 @@ import { render, screen, waitFor } from '@testing-library/react'
 import { fireEvent } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { ProjectView } from '../App'
-import { api, type Project, type Session } from '../lib/api'
+import { api, ApiError, type Project, type Session } from '../lib/api'
 
 vi.mock('../lib/supabase', () => ({
   accessToken: async () => 'test-token',
@@ -210,13 +210,81 @@ describe('a session with a display name', () => {
  * only list you could have.
  */
 describe('closing a session', () => {
+  const uncommitted = (files: number, bytes = 1200) =>
+    vi.spyOn(api, 'sessionUncommitted').mockResolvedValue({
+      files,
+      bytes,
+      limit_bytes: 50_000_000,
+      too_big: bytes > 50_000_000,
+    })
+
   it('offers it on your own sessions', async () => {
+    uncommitted(0)
+    const remove = vi.spyOn(api, 'deleteSession').mockResolvedValue(undefined)
+    view([session({})])
+
+    fireEvent.click(await screen.findByRole('button', { name: 'close' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Close session' }))
+
+    await waitFor(() => expect(remove).toHaveBeenCalledWith('p1', 'olol', false))
+  })
+
+  /**
+   * The bare button closed on one tap, deleting the checkout, with nothing
+   * between a thumb on its way to "window" and the agent's work. It asks
+   * now, and says what will survive.
+   */
+  it('asks first, and says how much uncommitted work is kept', async () => {
+    uncommitted(3)
     const remove = vi.spyOn(api, 'deleteSession').mockResolvedValue(undefined)
     view([session({})])
 
     fireEvent.click(await screen.findByRole('button', { name: 'close' }))
 
-    await waitFor(() => expect(remove).toHaveBeenCalledWith('p1', 'olol'))
+    expect(
+      await screen.findByText(/3 uncommitted files will be kept in a hidden snapshot/),
+    ).toBeInTheDocument()
+    expect(screen.getByText(/Files git ignores, such as \.env, are not kept/)).toBeInTheDocument()
+    expect(remove).not.toHaveBeenCalled()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    expect(screen.queryByRole('button', { name: 'Close session' })).toBeNull()
+    expect(remove).not.toHaveBeenCalled()
+  })
+
+  it('asks again when the work is too big to keep, and closes anyway only when told', async () => {
+    uncommitted(4210, 312_000_000)
+    const remove = vi
+      .spyOn(api, 'deleteSession')
+      .mockRejectedValueOnce(
+        new ApiError(409, 'Too much.', 'uncommitted_too_big', { bytes: 312_000_000 }),
+      )
+      .mockResolvedValueOnce(undefined)
+    view([session({})])
+
+    fireEvent.click(await screen.findByRole('button', { name: 'close' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Close session' }))
+
+    expect(
+      await screen.findByText(/Couldn't save 312\.0 MB of uncommitted changes in olol/),
+    ).toBeInTheDocument()
+    expect(remove).toHaveBeenCalledTimes(1)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Close anyway' }))
+
+    await waitFor(() => expect(remove).toHaveBeenLastCalledWith('p1', 'olol', true))
+  })
+
+  it('shows any other failure as an error rather than a question', async () => {
+    uncommitted(0)
+    vi.spyOn(api, 'deleteSession').mockRejectedValue(new ApiError(502, 'SSH went away.'))
+    view([session({})])
+
+    fireEvent.click(await screen.findByRole('button', { name: 'close' }))
+    fireEvent.click(await screen.findByRole('button', { name: 'Close session' }))
+
+    expect(await screen.findByText('SSH went away.')).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Close anyway' })).toBeNull()
   })
 
   it('offers it on a colleague\'s only to an owner', () => {

@@ -48,6 +48,7 @@ from ..runtime import (
 from ..schemas import (
     AccountChoiceIn,
     DockerAccessIn,
+    LeftoverKeptOut,
     LeftoversCleanIn,
     LeftoversCleanOut,
     LeftoverSessionOut,
@@ -59,6 +60,7 @@ from ..schemas import (
     SessionCreateIn,
     SessionOut,
     SessionStartIn,
+    UncommittedOut,
 )
 from ..ssh import SSHError
 
@@ -1124,22 +1126,28 @@ async def start_session(
     return SessionOut.model_validate({**row, "start_note": start_note})
 
 
-@router.delete(
-    "/{project_id}/sessions/{name}", status_code=status.HTTP_204_NO_CONTENT
-)
-async def delete_session(
-    project_id: UUID, name: str, principal: Principal = Depends(current_principal)
-) -> None:
-    """Kill a session and forget it.
+def _too_big_to_keep(files: int, size: int) -> HTTPException:
+    """The refusal the app turns into "close anyway?"."""
+    limit = workspaces.CLOSE_SNAPSHOT_MAX_BYTES / 1_000_000
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "uncommitted_too_big",
+            "message": (
+                f"This session has {workspaces.describe_uncommitted(files, size)}: more "
+                f"than the {limit:.0f} MB a hidden snapshot keeps. Closing it anyway "
+                "deletes them."
+            ),
+            "files": files,
+            "bytes": size,
+        },
+    )
 
-    Yours to remove, or the project owner's to reclaim. The worktree goes with
-    it, and so does everything else the session wrote to its home — caches,
-    uploads, harness auth. Only the branch survives, because it may hold the
-    only copy of work and a "close this session" button should not be able to
-    destroy that.
-    """
-    session_name = sessions.sanitise_name(name)
 
+async def _session_to_close(
+    principal: Principal, project_id: UUID, session_name: str
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """(project, session row), if the caller may close the session."""
     async with user_session(principal.claims) as conn:
         project = await queries.get_project(conn, project_id)
         if project is None:
@@ -1152,12 +1160,81 @@ async def delete_session(
             "That session belongs to someone else. Only they, or an owner of "
             "the project, can remove it."
         )
+    return project, row
+
+
+@router.get("/{project_id}/sessions/{name}/uncommitted", response_model=UncommittedOut)
+async def session_uncommitted(
+    project_id: UUID, name: str, principal: Principal = Depends(current_principal)
+) -> UncommittedOut:
+    """What closing this session would keep in a hidden snapshot.
+
+    Asked by the close confirmation, so it can say how many files are kept
+    rather than make a promise it cannot check. Only whoever may close the
+    session may ask.
+    """
+    session_name = sessions.sanitise_name(name)
+    await _session_to_close(principal, project_id, session_name)
+    try:
+        ctx = await runtime.load_project_context(
+            principal.claims, project_id, require=CAN_OBSERVE
+        )
+        conn_ssh = await ssh.pool.get(ctx.target)
+        found = await workspaces.uncommitted(conn_ssh, ctx.container, session_name)
+    except NotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except (SSHError, workspaces.SnapshotFailed) as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    return UncommittedOut(
+        files=found.files,
+        bytes=found.bytes,
+        limit_bytes=workspaces.CLOSE_SNAPSHOT_MAX_BYTES,
+        too_big=found.bytes > workspaces.CLOSE_SNAPSHOT_MAX_BYTES,
+    )
+
+
+@router.delete(
+    "/{project_id}/sessions/{name}", status_code=status.HTTP_204_NO_CONTENT
+)
+async def delete_session(
+    project_id: UUID,
+    name: str,
+    principal: Principal = Depends(current_principal),
+    force: bool = False,
+) -> None:
+    """Kill a session and forget it.
+
+    Yours to remove, or the project owner's to reclaim. The worktree goes with
+    it, and so does everything else the session wrote to its home — caches,
+    uploads, harness auth. What it had not committed is kept first, in a hidden
+    snapshot a session of the same name gets back (see
+    `workspaces.preserve_worktree`), and the branch survives as it always has:
+    either may hold the only copy of work, and a "close this session" button
+    should not be able to destroy that.
+
+    Refused with 409 when that work cannot be kept — too big for a snapshot, or
+    git failed — unless `force`, which the app sends once the person has been
+    told what will be lost.
+    """
+    session_name = sessions.sanitise_name(name)
+    project, row = await _session_to_close(principal, project_id, session_name)
 
     try:
         ctx = await runtime.load_project_context(
             principal.claims, project_id, require=CAN_OBSERVE
         )
         conn_ssh = await ssh.pool.get(ctx.target)
+        if not force:
+            # Before anything is stopped, so a refusal leaves the session
+            # exactly as it was. The snapshot below measures again once the
+            # agent has stopped and cannot add more; this first look is what
+            # keeps the usual refusal from stopping an agent for nothing.
+            try:
+                found = await workspaces.uncommitted(conn_ssh, ctx.container, session_name)
+            except workspaces.SnapshotFailed:
+                found = None
+            if found and found.bytes > workspaces.CLOSE_SNAPSHOT_MAX_BYTES:
+                raise _too_big_to_keep(found.files, found.bytes)
         # What the session last saw of its account's plan limits, before its
         # HOME — and the status-line file in it — goes. The monitor reads it
         # every couple of minutes too; this is the last word.
@@ -1172,11 +1249,38 @@ async def delete_session(
             time.time(),
         )
         await sessions.kill_session(conn_ssh, ctx.container, session_name)
-        await workspaces.remove_worktree(conn_ssh, ctx.container, session_name)
-        await sessions.remove_session_home(conn_ssh, ctx.container, session_name)
+        workdir = workspaces.workdir_for(session_name)
+        async with workspaces.worktree_lock(ctx.container, workdir):
+            try:
+                kept = await workspaces.preserve_worktree(
+                    conn_ssh,
+                    ctx.container,
+                    session_name,
+                    author_name=principal.email or "Moonphase",
+                    author_email=principal.email or "moonphase@localhost",
+                )
+            except workspaces.SnapshotFailed as exc:
+                if not force:
+                    raise HTTPException(
+                        status_code=409,
+                        detail={
+                            "code": "uncommitted_not_saved",
+                            "message": (
+                                "Could not save this session's uncommitted changes, so "
+                                f"it was not closed. Git said: {exc}"
+                            ),
+                        },
+                    ) from exc
+                log.warning("closing %s without its uncommitted work: %s", session_name, exc)
+            else:
+                if kept.too_big and not force:
+                    raise _too_big_to_keep(kept.files, kept.bytes)
+            await workspaces.remove_worktree(conn_ssh, ctx.container, session_name)
+            await sessions.remove_session_home(conn_ssh, ctx.container, session_name)
     except (SSHError, NotFound) as exc:
         # The row must still go: an unreachable server should not leave a
-        # session the user cannot remove.
+        # session the user cannot remove. Nothing on disk was touched, and the
+        # directory it leaves is a leftover whose cleanup snapshots it first.
         log.warning("could not clean up session %s: %s", session_name, exc)
 
     async with user_session(principal.claims) as conn:
@@ -1258,21 +1362,28 @@ async def clean_leftovers(
 
     Only names that are still left over right now are touched — the list is
     found again rather than trusted, so a session started since the caller
-    looked is never removed.
+    looked is never removed. Uncommitted work in a directory's checkout is
+    snapshotted first; one whose work cannot be is kept, and listed with why,
+    unless `force`.
     """
     conn_ssh, container, found = await _leftovers(principal, project_id)
     wanted = set(payload.names)
     doomed = [d for d in found if d.name in wanted]
     try:
-        await leftovers.remove(conn_ssh, container, [d.name for d in doomed])
+        removal = await leftovers.remove(
+            conn_ssh, container, [d.name for d in doomed], force=payload.force
+        )
     except SSHError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+    gone = [d for d in doomed if d.name in set(removal.removed)]
     log.info(
-        "removed %d leftover session directories from %s", len(doomed), container
+        "removed %d leftover session directories from %s", len(gone), container
     )
     return LeftoversCleanOut(
-        removed=[d.name for d in doomed],
-        freed_bytes=sum(d.bytes for d in doomed),
+        removed=[d.name for d in gone],
+        freed_bytes=sum(d.bytes for d in gone),
+        kept=[LeftoverKeptOut(name=n, reason=r) for n, r in removal.kept.items()],
+        saved=removal.saved,
     )
 
 

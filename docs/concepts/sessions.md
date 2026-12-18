@@ -108,6 +108,27 @@ merge, which is a problem git already solved. Closing a session removes its
 checkout and keeps its branch, because that branch may hold the only copy of
 something.
 
+What the session had not committed is kept too. Before the checkout goes, its
+staged, unstaged and new files are snapshotted to a hidden ref,
+`refs/moonphase/closed/<session>` — never to the branch, where they would be
+pushed and land in a pull request nobody chose to make. Open a session with the
+same name again and they come back as uncommitted changes, and the app says so.
+If the branch has moved on so far that they no longer apply cleanly, they are
+left out rather than half-applied, kept as `refs/moonphase/kept/<session>/<id>`,
+and the app gives that name; `git diff <ref>^ <ref> | git apply` in the
+session's terminal brings them in by hand. Files `.gitignore` covers — `.env`,
+`node_modules`, build output — are not kept, and the close confirmation says
+so along with how many files it will keep.
+
+All of `/workspace/.git` is shared by every session's checkout, so a snapshot
+over 50 MB — a dataset or build directory nobody ignored, usually — is not
+taken unasked: the app says how much there is and asks whether to close anyway,
+which deletes it. Closing is refused the same way if git cannot save the work
+at all. A server that cannot be reached at the time still lets the session go,
+touching nothing on disk; the folder it leaves is a leftover, and cleaning up
+leftovers snapshots each checkout the same way first, keeping (and listing) any
+folder whose work it could not save until you choose **Delete anyway**.
+
 A new session starts from origin's current tip of the branch you picked — or,
 with none picked, of the branch `/workspace` is on — fetched at that moment.
 `/workspace` is a shallow clone whose own copy of that branch is never updated

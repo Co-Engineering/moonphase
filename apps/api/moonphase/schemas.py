@@ -1253,11 +1253,34 @@ class LeftoversCleanIn(BaseModel):
     """
 
     names: list[str] = Field(max_length=1000)
+    # Delete even the ones whose uncommitted work could not be saved, after the
+    # person was told which and why.
+    force: bool = False
+
+
+class LeftoverKeptOut(BaseModel):
+    name: str
+    reason: str
 
 
 class LeftoversCleanOut(BaseModel):
     removed: list[str]
     freed_bytes: int
+    # Not deleted, because their uncommitted work could not be saved first.
+    kept: list[LeftoverKeptOut] = Field(default_factory=list)
+    # Deleted after their uncommitted work went into a hidden snapshot, which a
+    # session of the same name gets back.
+    saved: list[str] = Field(default_factory=list)
+
+
+class UncommittedOut(BaseModel):
+    """What closing a session would have to keep, for its confirmation."""
+
+    files: int
+    bytes: int
+    # Above this, a closing session's work is too big for a hidden snapshot.
+    limit_bytes: int
+    too_big: bool
 
 
 class LiveWindowOut(BaseModel):
