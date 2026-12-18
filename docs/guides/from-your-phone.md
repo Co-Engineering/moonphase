@@ -59,6 +59,25 @@ to phone width, and your desktop would find its session had shrunk.
 The feed writes back into the same session, so you lose nothing but the ability to do
 something unusual.
 
+## Stop the agent
+
+While your agent is working, a **Stop** button sits next to **Send**. It does what
+pressing Esc in the terminal does: Claude Code or Antigravity stops what it is doing
+and waits for your next message. It says **Stopping…** until the feed shows the agent
+has stopped, and then goes.
+
+Stop is only there when Esc would really stop something:
+
+- **Not while a question is showing.** Esc there is an answer ("No"), so answer the
+  question instead.
+- **Not once the agent has finished.** Moonphase checks that the terminal is still
+  changing before it presses anything.
+- **Once every few seconds.** Two presses of Esc close together on an idle Claude Code
+  open its rewind menu, so a second Stop within three seconds is refused.
+- **Only on your own sessions**, like everything else that types into one.
+- **Not for OpenCode or Pydantic AI.** Moonphase does not know which key stops them,
+  so it shows no button. Open the terminal to stop those.
+
 ## Send a photo
 
 The **+** button next to the message box opens your photo library or camera. Pick or take

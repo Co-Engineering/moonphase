@@ -553,6 +553,13 @@ class ClaudeCode(Harness):
             busy_patterns=(),
         )
 
+    def interrupt_keys(self) -> tuple[str, ...]:
+        # One Escape stops the turn, as the "esc to interrupt" hint under its
+        # spinner says. Never two close together: on an idle Claude Code a
+        # double Escape opens the rewind menu, which is why the feed's route
+        # sends one every few seconds at most.
+        return ("Escape",)
+
 
     def parse_transcript_record(self, record: Any, source: str | None = None) -> list[Any]:
         """Normalise one Claude Code transcript line.

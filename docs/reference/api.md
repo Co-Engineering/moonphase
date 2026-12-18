@@ -124,6 +124,7 @@ other call is identical regardless of which one kicked things off, keyed by
 | ------ | ---- | ------- |
 | `GET` | `/api/projects/{project_id}/feed` | Paged transcript |
 | `POST` | `/api/projects/{project_id}/feed/answer` | Answer the current prompt |
+| `POST` | `/api/projects/{project_id}/feed/interrupt` | Stop your agent mid-turn (Esc). 409 while it asks something or is not working, 429 within 3 s of the last |
 | `POST` | `/api/projects/{project_id}/feed/upload` | Upload an image, get back a path to send |
 | `GET` | `/api/projects/{project_id}/sessions/{name}/summary` | Counted plain-English digest |
 | `GET` | `/api/projects/{project_id}/sessions/{name}/changes` | Branch diff, committed or not |

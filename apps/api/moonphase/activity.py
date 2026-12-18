@@ -641,6 +641,90 @@ class QuestionChanged(NeedsTerminal):
     """The option tapped is not what that number means on screen any more."""
 
 
+# How long a pane gets to show that its agent is working before a Stop is
+# refused: it is read this many more times, this far apart (1.2 s in all). Claude Code's and
+# agy's spinners redraw several times a second for as long as a turn runs, so
+# a pane that stays the same that long belongs to an agent that has already
+# stopped. The monitor's record cannot say this: it is up to a sweep old, and
+# it goes on calling a still pane "working" for IDLE_AFTER_SECONDS.
+INTERRUPT_LOOKS = 4
+INTERRUPT_LOOK_SECONDS = 0.3
+
+
+class CannotInterrupt(Exception):
+    """A Stop that was not sent, and why."""
+
+
+class AskingSomething(CannotInterrupt):
+    """A question is on screen, where Esc is an answer rather than a Stop."""
+
+
+class NotWorking(CannotInterrupt):
+    """The agent is not in the middle of anything, so there is nothing to stop."""
+
+
+def _refuse_while_asking(pane: str, harness: Harness, signals: ActivitySignals) -> None:
+    prompt = parse_prompt(pane, signals)
+    if prompt is not None:
+        raise AskingSomething(
+            f"{harness.display_name} is asking something: {prompt.question} "
+            "Nothing was sent, since Esc would answer it. Answer it instead."
+        )
+
+
+async def send_interrupt(
+    conn: asyncssh.SSHClientConnection,
+    container: str,
+    harness: Harness,
+    *,
+    session: str = sessions.DEFAULT_SESSION,
+) -> None:
+    """Stop the agent's turn, as Esc in the terminal would — only while it is
+    working and asking nothing.
+
+    Esc is not a neutral key. At a permission prompt it means "No" (Claude
+    Code's dialog says "Esc to cancel"), and on an idle Claude Code a second
+    one opens the rewind menu. So the pane is read first and the Stop refused
+    if a question is on it; then it is watched until it changes, since a
+    working agent's spinner redraws within a fraction of a second; and only
+    then is the key pressed. A question that appears while watching refuses
+    it too. Raises a `CannotInterrupt` for every Stop it does not send.
+
+    Spacing Stops out, so that two never arrive as a double Escape, is the
+    caller's to do: it is about every request for this session, not this one.
+    """
+    keys = harness.interrupt_keys()
+    if not keys:
+        raise CannotInterrupt(
+            f"Moonphase does not know how to stop {harness.display_name} from here. "
+            "Use the terminal."
+        )
+    signals = harness.activity_signals()
+    first = await sessions.capture_pane(conn, container, session=session, lines=80)
+    _refuse_while_asking(first, harness, signals)
+    working = False
+    if first.strip():
+        working = _match(first, signals.busy_patterns) is not None
+        for _ in range(INTERRUPT_LOOKS):
+            if working:
+                break
+            await asyncio.sleep(INTERRUPT_LOOK_SECONDS)
+            pane = await sessions.capture_pane(conn, container, session=session, lines=80)
+            if not pane.strip():
+                # A read that failed is not a change; it says nothing either way.
+                continue
+            _refuse_while_asking(pane, harness, signals)
+            working = (
+                _digest(pane) != _digest(first)
+                or _match(pane, signals.busy_patterns) is not None
+            )
+    if not working:
+        raise NotWorking(
+            f"{harness.display_name} is not working on anything, so there is nothing to stop."
+        )
+    await sessions.send_key_names(conn, container, list(keys), session=session)
+
+
 def agent_name(harness: Harness | None) -> str:
     """What a notification calls the agent.
 

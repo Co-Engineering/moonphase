@@ -550,6 +550,14 @@ class Antigravity(Harness):
             ),
         )
 
+    def interrupt_keys(self) -> tuple[str, ...]:
+        # agy's own footer says so: "esc to cancel" under the spinner while
+        # it works, "? for shortcuts" once it is done (the busy and idle panes
+        # in tests/fixtures/antigravity, from the shipped 1.4.3). The same
+        # footer shows under a permission prompt, where Esc is "No" — which is
+        # why a Stop is refused while one is on screen.
+        return ("Escape",)
+
     def parse_transcript_record(self, record: Any, source: str | None = None) -> list[Any]:
         """Normalise one step of an agy transcript.
 

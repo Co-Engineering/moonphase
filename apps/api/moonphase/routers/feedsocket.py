@@ -247,6 +247,8 @@ async def project_feed(
             "events": [e.to_dict() for e in page.events],
             "available": page.available,
             "cursor": page.cursor,
+            # Whether the feed may offer a Stop: see `feed.interrupt`.
+            "can_interrupt": bool(harness.interrupt_keys()),
         },
     )
 

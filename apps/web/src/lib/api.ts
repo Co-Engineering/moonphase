@@ -571,6 +571,12 @@ export interface FeedPage {
   available: boolean
   activity: ActivityState
   prompt: Prompt | null
+  /**
+   * Whether the session's harness has a key that stops it mid-turn, so the
+   * feed may offer Stop at all. Absent from older servers, which have no
+   * route to stop with.
+   */
+  can_interrupt?: boolean
 }
 
 export interface FeedUpload {
@@ -952,6 +958,16 @@ export const api = {
     request<void>(
       `/api/projects/${projectId}/feed/answer${session ? `?session=${encodeURIComponent(session)}` : ''}`,
       { method: 'POST', body: JSON.stringify(label === undefined ? { key } : { key, label }) },
+    ),
+  /**
+   * Stops the agent mid-turn, as Esc in the terminal would. Refused (409)
+   * while a question is showing or the agent is not working, and (429) within
+   * a few seconds of the last Stop.
+   */
+  interruptFeed: (projectId: string, session?: string) =>
+    request<void>(
+      `/api/projects/${projectId}/feed/interrupt${session ? `?session=${encodeURIComponent(session)}` : ''}`,
+      { method: 'POST' },
     ),
   /** Drops an image into the session so a message can point at it by path. */
   uploadFeedImage: (projectId: string, file: File, session?: string) => {

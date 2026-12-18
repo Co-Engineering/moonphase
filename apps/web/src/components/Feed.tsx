@@ -17,6 +17,16 @@ import { Markdown } from './Markdown'
 const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
 const MAX_ATTACHMENT_MESSAGE = 'Attachments are limited to 15 MB.'
 
+// How long a Stop that went through waits for the activity to change before
+// it can be pressed again. An Escape can arrive and change nothing — the turn
+// was ending anyway — and a button stuck on "Stopping…" would leave no way to
+// try again.
+const STOP_PENDING_MAX_MS = 10_000
+// A second tap on Stop this soon after the first is the same tap twice, not a
+// second request. Sent, it would come back refused (the server takes one Stop
+// per session every few seconds) and put an error under a Stop that worked.
+const STOP_TAP_GUARD_MS = 500
+
 interface Attachment {
   id: string
   file: File
@@ -230,6 +240,11 @@ export function Feed({
   const [message, setMessage] = useState('')
   const [sending, setSending] = useState(false)
   const [attachments, setAttachments] = useState<Attachment[]>([])
+  // Whether this session's harness has a key that stops it (the server says),
+  // and whether a Stop has been sent that the activity has not answered yet.
+  const [canInterrupt, setCanInterrupt] = useState(false)
+  const [stopping, setStopping] = useState(false)
+  const stopTappedAtRef = useRef(0)
 
   const bottomRef = useRef<HTMLDivElement | null>(null)
   const scrollerRef = useRef<HTMLDivElement | null>(null)
@@ -324,6 +339,8 @@ export function Feed({
     disposedRef.current = false
     setEvents([])
     setPrompt(null)
+    setCanInterrupt(false)
+    setStopping(false)
     setAttachments((current) => {
       revokeAttachments(current)
       return []
@@ -352,6 +369,7 @@ export function Feed({
           const page = await api.feed(projectId, session, cursor || undefined)
           cursor = page.cursor
           setAvailable(page.available)
+          setCanInterrupt(page.can_interrupt === true)
           setActivity(page.activity)
           setPrompt(page.prompt)
           setEvents((current) => merge(current, page.events))
@@ -390,6 +408,7 @@ export function Feed({
           const msg = JSON.parse(event.data as string)
           if (msg.type === 'page') {
             setAvailable(msg.available ?? true)
+            setCanInterrupt(msg.can_interrupt === true)
             setEvents(msg.events ?? [])
           } else if (msg.type === 'events') {
             setEvents((current) => merge(current, msg.events ?? []))
@@ -482,6 +501,41 @@ export function Feed({
     },
     [projectId, session, revokeAttachments],
   )
+
+  // Esc in the terminal, pressed from here. The server decides whether it is
+  // safe to send — not while a question is showing, not to an agent that has
+  // already stopped, not twice in a row — so this only has to keep one tap
+  // from becoming two requests, and say "Stopping…" until it shows.
+  const stop = useCallback(async () => {
+    const now = Date.now()
+    if (now - stopTappedAtRef.current < STOP_TAP_GUARD_MS) return
+    stopTappedAtRef.current = now
+    setStopping(true)
+    setError(null)
+    try {
+      await api.interruptFeed(projectId, session)
+    } catch (err) {
+      setStopping(false)
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }, [projectId, session])
+
+  // The Stop has landed once the activity changes, whatever it changes to:
+  // the button was for the work that was going on, and that is over.
+  useEffect(() => {
+    setStopping(false)
+  }, [activity])
+
+  useEffect(() => {
+    if (!stopping) return
+    const timer = window.setTimeout(() => setStopping(false), STOP_PENDING_MAX_MS)
+    return () => window.clearTimeout(timer)
+  }, [stopping])
+
+  // Only someone who could type here, and only while the agent is working on
+  // something: a question on screen takes Esc as its answer ("No"), so Stop
+  // goes the moment one appears.
+  const showStop = !readOnly && running && canInterrupt && !prompt && activity === 'working'
 
   // An edit awaiting approval: show its diff with the question, so the answer
   // is made on the change rather than on a file name.
@@ -753,6 +807,20 @@ export function Feed({
             onClick={() => readOnly && onRefusedInput?.()}
             disabled={!running || sending || !!prompt}
           />
+          {showStop && (
+            // Before Send, not after: when it goes, the message box grows
+            // into its place and Send stays put, so a late second tap lands
+            // on the box rather than sending whatever is typed in it.
+            <button
+              type="button"
+              className="danger"
+              title="Stop what it is doing, as Esc in the terminal would"
+              disabled={stopping}
+              onClick={() => void stop()}
+            >
+              {stopping ? 'Stopping…' : 'Stop'}
+            </button>
+          )}
           <button
             className="primary"
             type="submit"

@@ -417,6 +417,9 @@ class FeedOut(BaseModel):
     activity: str = "unknown"
     # Present only while the agent is blocked on a question.
     prompt: PromptOut | None = None
+    # Whether the session's harness has a key that stops it mid-turn, and so
+    # whether `feed/interrupt` can ever do anything here.
+    can_interrupt: bool = False
 
 
 class AnswerIn(BaseModel):
