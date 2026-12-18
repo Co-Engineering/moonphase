@@ -94,6 +94,129 @@ def test_a_project_wide_deny_cannot_be_reopened_by_a_session() -> None:
     assert "Bash(rm -rf /)" not in permissions.get("allow", [])
 
 
+def _merged_permissions(org=None, project=None, session=None) -> dict:
+    """The permissions object a session ends up with, from each layer's own.
+
+    A session row with only a CLAUDE.md stands in when no session
+    permissions are given, so the merge always runs rather than taking the
+    no-op path for an org-only profile.
+    """
+    profile = _profile(
+        claude_settings_json=json.dumps({"permissions": org}) if org is not None else None
+    )
+    project_row = (
+        {"claude_settings_json": json.dumps({"permissions": project})}
+        if project is not None
+        else None
+    )
+    session_row = (
+        {"claude_settings_json": json.dumps({"permissions": session})}
+        if session is not None
+        else {"claude_md": "Session rules"}
+    )
+    merged = HARNESS.compose_project_layers(profile, project_row, session_row)
+    return json.loads(merged.claude_settings_json or "{}").get("permissions", {})
+
+
+def test_a_project_permission_mode_reaches_its_sessions() -> None:
+    """The bug this pins down: the merge rebuilt `permissions` from the
+    allow/ask/deny lists alone, so a project that asked for plan mode had its
+    sessions start in the default mode as soon as anything else was
+    configured below the org."""
+    permissions = _merged_permissions(project={"defaultMode": "plan"})
+
+    assert permissions == {"defaultMode": "plan"}
+
+
+def test_the_org_mode_is_kept_when_a_session_only_adds_rules() -> None:
+    permissions = _merged_permissions(
+        org={"defaultMode": "acceptEdits"},
+        session={"allow": ["Bash(npm test)"]},
+    )
+
+    assert permissions == {"defaultMode": "acceptEdits", "allow": ["Bash(npm test)"]}
+
+
+def test_the_strictest_permission_mode_wins_whichever_layer_set_it() -> None:
+    """Like a deny rule, a project's mode must not be loosened by someone's
+    own session: whichever layer asks for the more careful mode gets it."""
+    assert _merged_permissions(
+        org={"defaultMode": "acceptEdits"},
+        project={"defaultMode": "default"},
+        session={"defaultMode": "bypassPermissions"},
+    )["defaultMode"] == "default"
+    assert _merged_permissions(
+        org={"defaultMode": "bypassPermissions"},
+        session={"defaultMode": "plan"},
+    )["defaultMode"] == "plan", "a narrower layer may always be stricter"
+    assert _merged_permissions(
+        project={"defaultMode": "auto"},
+        session={"defaultMode": "acceptEdits"},
+    )["defaultMode"] == "acceptEdits"
+    assert _merged_permissions(
+        org={"defaultMode": "plan"},
+        session={"defaultMode": "dontAsk"},
+    )["defaultMode"] == "dontAsk"
+
+
+def test_manual_counts_as_the_default_mode() -> None:
+    """Claude Code accepts "manual" as another name for "default"."""
+    assert _merged_permissions(
+        org={"defaultMode": "manual"},
+        session={"defaultMode": "acceptEdits"},
+    )["defaultMode"] == "manual"
+
+
+def test_a_mode_claude_code_does_not_have_cannot_displace_one_it_does() -> None:
+    """An unknown mode is as likely a typo as a new mode, and a typo in a
+    session must not undo the project's choice. Alone it is passed through,
+    for Claude Code to judge."""
+    assert _merged_permissions(
+        project={"defaultMode": "plan"},
+        session={"defaultMode": "plna"},
+    )["defaultMode"] == "plan"
+    assert _merged_permissions(session={"defaultMode": "someNewMode"}) == {
+        "defaultMode": "someNewMode"
+    }
+
+
+def test_something_one_layer_switches_off_stays_off() -> None:
+    """`disable*` keys and blocking reads outside the working directories
+    only ever take something away, so any layer setting one keeps it set."""
+    permissions = _merged_permissions(
+        org={"disableBypassPermissionsMode": "disable"},
+        project={"disableAutoMode": "disable", "blockReadsOutsideWorkingDirectories": True},
+        session={"disableAutoMode": False, "blockReadsOutsideWorkingDirectories": False},
+    )
+
+    assert permissions == {
+        "disableBypassPermissionsMode": "disable",
+        "disableAutoMode": "disable",
+        "blockReadsOutsideWorkingDirectories": True,
+    }
+
+
+def test_extra_directories_from_every_layer_are_kept() -> None:
+    permissions = _merged_permissions(
+        org={"additionalDirectories": ["/data"]},
+        project={"additionalDirectories": ["/shared", "/data"]},
+        session={"additionalDirectories": ["/scratch"]},
+    )
+
+    assert permissions["additionalDirectories"] == ["/data", "/shared", "/scratch"]
+
+
+def test_a_permissions_key_nobody_knows_about_yet_is_not_dropped() -> None:
+    """Whatever Claude Code adds to `permissions` next is kept, with the
+    most specific layer winning it like any other setting."""
+    permissions = _merged_permissions(
+        org={"someFutureKey": "org"},
+        session={"someFutureKey": "session"},
+    )
+
+    assert permissions == {"someFutureKey": "session"}
+
+
 def test_a_project_layer_cannot_plant_a_hook() -> None:
     """hooks run arbitrary shell commands on tool-use events. A plain
     write-collaborator can set project-level config, and it applies to every

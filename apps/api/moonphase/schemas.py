@@ -657,6 +657,9 @@ class WorkspaceProfileOut(BaseModel):
     # agy's own settings.json keys every session starts with — Moonphase's
     # defaults until the person saves their own.
     antigravity_settings: dict[str, Any] = Field(default_factory=dict)
+    # Whether an agent cut off by a server restart is told to carry on; see
+    # WorkspaceProfile.
+    continue_after_restart: bool = False
     # Connection state, never the credentials themselves.
     harness_connected: bool = False
     harness_auth_mode: str | None = None
@@ -675,6 +678,11 @@ class AntigravityFirstRunIn(BaseModel):
     org_id: UUID | None = None
     accept_terms: bool
     trust_folders: bool
+
+
+class ContinueAfterRestartIn(BaseModel):
+    org_id: UUID | None = None
+    enabled: bool
 
 
 # --- project / session Claude config ----------------------------------------

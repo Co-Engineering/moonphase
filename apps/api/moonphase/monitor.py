@@ -40,7 +40,7 @@ from . import harness as harness_registry
 from .activity import ActivityState
 from .config import get_settings
 from .db import service_session
-from .harness import SessionSpace
+from .harness import HarnessKind, SessionSpace
 from .ssh import SSHError
 
 log = logging.getLogger(__name__)
@@ -72,6 +72,34 @@ PLAN_LIMITS_SECONDS = 300.0
 # thousand SSH round-trips a day against a server that has nothing to gain
 # from them.
 RESUME_RETRY_INTERVAL_SECONDS = 600.0
+
+# What a session that was working when its server restarted is told once it
+# is back, for a person who asked for that (`continue_after_restart`). One
+# line, because Enter sends it. The restart cut a step off somewhere between
+# starting and finishing, so the agent is asked to find out which before it
+# does anything twice: a second push or a second migration is worse than a
+# pause.
+CONTINUE_PROMPT = (
+    "The server this session runs on restarted and cut your last turn short. "
+    "Please carry on where you left off. A step you were in the middle of that "
+    "changes something (a command, a file write, a push, a migration, a request "
+    "to another system) may already have taken effect, in full or in part, before "
+    "the restart. Before you repeat one, check whether it already happened, and if "
+    "you cannot tell, say so instead of repeating it. If you had already finished, "
+    "just say so."
+)
+
+# How long a session brought back after a restart may take to reach its
+# input box before the monitor stops waiting to tell it to carry on. Anything
+# slower has something else on screen, such as a sign-in or the question
+# about trusting the folder, and a person who deals with that is there to say
+# what happens next.
+CONTINUE_READY_SECONDS = 600.0
+
+# The shortest time between two "carry on"s to one session. A restart soon
+# after the last one may be the work itself bringing the container down (a
+# build that runs it out of memory, say), and carrying on would do it again.
+CONTINUE_AGAIN_SECONDS = 1800.0
 
 # Disk does not move in twenty seconds. Once every five minutes per server is
 # plenty to catch a fill-up coming, and it is a real round trip — docker
@@ -122,6 +150,16 @@ class SessionMonitor:
         # When we last tried to bring a container's sessions back, so a
         # container that cannot resume is not retried every sweep.
         self._resume_attempted: dict[str, float] = {}
+        # Sessions that were working when they went missing. Held here as well
+        # as read from the row, because a sweep that finds the container down
+        # records its sessions as stopped, and by the time the container is
+        # back that is all the database says.
+        self._lost_while_working: set[str] = set()
+        # Sessions brought back after a restart that are to be told to carry
+        # on once their input box shows, each with when to stop waiting; and
+        # when each session was last told.
+        self._continue_pending: dict[str, float] = {}
+        self._continued_at: dict[str, float] = {}
         # When each server's disk/CPU/memory was last read, and when it was
         # last swept for orphaned volumes — both keyed by server id.
         self._resources_checked: dict[str, float] = {}
@@ -267,6 +305,7 @@ class SessionMonitor:
                 ),
             )
             for row in group:
+                self._remember_if_working(row)
                 await self._settle(row, activity.Snapshot(
                     state=ActivityState.STOPPED, digest=""
                 ))
@@ -323,6 +362,7 @@ class SessionMonitor:
             pane = panes.get(name)
             if pane is None:
                 # Listed as running in the database, absent from tmux.
+                self._remember_if_working(row)
                 await self._settle(row, activity.Snapshot(
                     state=ActivityState.STOPPED, digest=""
                 ))
@@ -330,6 +370,11 @@ class SessionMonitor:
 
             harness = harness_registry.get(str(row["harness"]))
             session_key = str(row["session_id"])
+            # Back, whether resumed above or by a person, so whatever it was
+            # doing when it went missing no longer applies.
+            self._lost_while_working.discard(session_key)
+            if session_key in self._continue_pending:
+                await self._continue_when_ready(conn_ssh, container, row, pane)
             # `setdefault`, not `get`. The clock that measures "how long has
             # this pane been still" used to be started only when the pane
             # changed, so a session that stopped changing never accumulated any
@@ -403,7 +448,7 @@ class SessionMonitor:
                 space = SessionSpace(
                     home=str(row["home_dir"]), workdir=str(row["workdir"])
                 )
-                await sessions.ensure_session(
+                created = await sessions.ensure_session(
                     conn_ssh,
                     container,
                     harness_kind=str(row["harness"]),
@@ -413,6 +458,11 @@ class SessionMonitor:
                     resume=True,
                 )
                 resumed += 1
+                # Only a session started here, with `--continue`. One that
+                # already existed was started by someone else in the meantime,
+                # maybe as a fresh conversation with nothing to carry on.
+                if created:
+                    self._arrange_continue(row, profile)
             except Exception as exc:  # noqa: BLE001 — one session must not sink the rest
                 log.info(
                     "monitor: could not auto-resume %s in %s: %s",
@@ -420,6 +470,75 @@ class SessionMonitor:
                 )
                 failed += 1
         return resumed, failed
+
+    def _remember_if_working(self, row: dict[str, Any]) -> None:
+        if row.get("activity") == ActivityState.WORKING:
+            self._lost_while_working.add(str(row["session_id"]))
+
+    def _arrange_continue(self, row: dict[str, Any], profile: Any) -> None:
+        """Decide whether a session just brought back should be told to carry on.
+
+        Only for a person who turned it on, and only a session that was
+        working when it went missing: one that had finished, or was waiting
+        on a question, has nothing to carry on with. Claude Code only for
+        now, the harness the setting sits with; the others' resume is either
+        missing or not yet checked against what they show when they are back.
+        """
+        key = str(row["session_id"])
+        was_working = (
+            row.get("activity") == ActivityState.WORKING or key in self._lost_while_working
+        )
+        self._lost_while_working.discard(key)
+        if not was_working or not getattr(profile, "continue_after_restart", False):
+            return
+        if str(row["harness"]) != HarnessKind.CLAUDE_CODE:
+            return
+        last = self._continued_at.get(key)
+        if last is not None and time.monotonic() - last < CONTINUE_AGAIN_SECONDS:
+            log.info(
+                "monitor: %s restarted again soon after it was told to carry on; "
+                "leaving it for its owner",
+                row["tmux_session"],
+            )
+            return
+        self._continue_pending[key] = time.monotonic() + CONTINUE_READY_SECONDS
+
+    async def _continue_when_ready(
+        self, conn_ssh: Any, container: str, row: dict[str, Any], pane: str
+    ) -> None:
+        """Send the one "carry on" a resumed session is owed, once it can take it.
+
+        `--continue` takes a few seconds to reopen the conversation, so this
+        waits for a sweep that finds the input box showing. Anything typed
+        sooner, or over a question on screen, would answer that instead.
+        """
+        key = str(row["session_id"])
+        deadline = self._continue_pending.get(key)
+        if deadline is None:
+            return
+        if time.monotonic() > deadline:
+            del self._continue_pending[key]
+            log.info(
+                "monitor: %s did not reach its input box after the restart; "
+                "not telling it to carry on",
+                row["tmux_session"],
+            )
+            return
+        if not activity.ready_for_input(pane):
+            return
+        # Forgotten before sending rather than after, so a send that fails
+        # part way is not repeated: one message at most, never two.
+        del self._continue_pending[key]
+        self._continued_at[key] = time.monotonic()
+        try:
+            await sessions.send_keys(
+                conn_ssh, container, CONTINUE_PROMPT, session=str(row["tmux_session"])
+            )
+            log.info("monitor: told %s to carry on after the restart", row["tmux_session"])
+        except Exception as exc:  # noqa: BLE001 — the sweep goes on either way
+            log.info(
+                "monitor: could not tell %s to carry on: %s", row["tmux_session"], exc
+            )
 
     async def _collect_usage(
         self, conn_ssh: Any, container: str, group: list[dict[str, Any]]

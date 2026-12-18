@@ -23,8 +23,11 @@ team's own committed `.claude/` files. CLAUDE.md instructions from every layer t
 sets one are concatenated together; MCP servers and skills merge by name, with the
 more specific scope winning a collision; permission rules union, with the strictest
 decision winning regardless of which layer set it — a project-wide `deny` cannot be
-quietly reopened by someone's own session settings; environment variables merge by
-key, most specific scope wins.
+quietly reopened by someone's own session settings; the rest of the permissions go
+the same way, so the default mode is the strictest any layer asks for, anything a
+layer switches off (`disableBypassPermissionsMode`, `disableAutoMode`,
+`blockReadsOutsideWorkingDirectories`) stays off, and `additionalDirectories` from
+every layer are kept; environment variables merge by key, most specific scope wins.
 
 ## Permissions and behaviour
 
@@ -49,10 +52,46 @@ is a dropdown:
 - **Plan mode** — read-only until you approve
 - **Bypass all permission prompts**
 
+When more than one scope sets a mode, the strictest wins, whichever scope it came from.
+From strictest to least strict: `dontAsk` (only what the rules allow, never asks),
+plan, ask each time, accept file edits, `auto`, bypass. A project in plan mode stays in
+plan mode in every session, even one whose own settings say bypass. The two modes the
+dropdown does not offer can still be set with **Edit as JSON**.
+
 !!! warning "Bypass means bypass"
     Every tool runs without asking, including commands that delete files or reach the
     network. Reasonable in a throwaway container — and this is one — but it is your
     account and your repository inside it.
+
+### Usage limits
+
+**When a usage limit stops Claude, wait for it to reset and carry on** is Claude Code's
+own `autoContinueAtUsageLimit` setting. Claude Code has it on unless it is turned off,
+so the box starts ticked. It only applies when signed in with a Claude subscription.
+Turned off, Claude stops at the limit and offers the wait as a choice instead.
+
+Like the rest of this form it can be set per organization, project or session, and the
+most specific scope that sets it wins. Unticking writes `false`, and ticking it again
+writes `true` rather than removing the key, so a session can turn it back on over a
+project that turned it off.
+
+## After a server restart
+
+When a server restarts, Moonphase brings every session on it back by itself, with its
+conversation reopened ([how](../concepts/sessions.md#surviving-a-reboot)). The agent
+then waits for you.
+
+**Settings → Claude Code → Continue interrupted work after a restart** goes one step
+further. With it on, a Claude Code session that was working when the server went down
+is told to carry on once Claude is back at its input box. The message asks it to check
+first whether the step it was in the middle of already happened, such as a push, a
+migration or a request to another system, and to say so if it cannot tell rather than
+do it twice.
+
+It is off by default, and it is yours alone: it covers sessions that run on your
+account, in every project. A session gets this message at most once per restart, and
+not again if its server restarts within half an hour of the last one, in case the work
+itself is what keeps bringing it down.
 
 ## MCP servers
 

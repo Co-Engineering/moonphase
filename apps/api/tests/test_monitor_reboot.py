@@ -409,3 +409,229 @@ def test_the_sweep_reads_each_sessions_own_harness() -> None:
     source = inspect.getsource(monitor_module._running_projects)
     assert "s.harness" in source
     assert "p.harness" not in source
+
+
+# ---------------------------------------------------------------------------
+# Carrying on after the restart
+#
+# `--continue` reopens the conversation and then waits, so an agent that was
+# halfway through something sits idle until someone notices. A person can ask
+# for it to be told to carry on instead: once, when it was working as it went
+# away, and only when its input box is back so the words reach the agent.
+# ---------------------------------------------------------------------------
+
+READY = """\
+⏺ Reading the migration again.
+────────────────────────────────────────────────────────────
+❯
+────────────────────────────────────────────────────────────
+  ? for shortcuts
+"""
+
+STARTING = """\
+ ▐▛███▜▌   Claude Code
+ Resuming conversation…
+"""
+
+
+def _continuing_profile(enabled: bool = True) -> WorkspaceProfile:
+    profile = _authed_profile()
+    profile.continue_after_restart = enabled
+    return profile
+
+
+class _Resumable:
+    """What the fake resume path returns, and what was typed.
+
+    Set `profile` and `created` before a sweep, queue what each read of the
+    container's panes returns in `panes`, and read keystrokes from `sent`.
+    """
+
+    def __init__(self) -> None:
+        self.profile = _continuing_profile()
+        self.created = True
+        self.panes: list[dict[str, str]] = []
+        self.sent: list[tuple[str, str]] = []
+
+
+@pytest.fixture
+def resumable(monkeypatch) -> _Resumable:
+    control = _Resumable()
+
+    async def fake_org(_conn, _uid):
+        return "o1"
+
+    async def fake_project(_conn, _pid):
+        return {"id": "proj-1"}
+
+    async def fake_profile(*a, **k):
+        return control.profile
+
+    async def fake_ensure(_conn, _container, **kwargs):
+        return control.created
+
+    async def next_panes(_conn, _container, **kw):
+        return control.panes.pop(0) if control.panes else {}
+
+    async def fake_send(_conn, _container, keys, *, session, enter=True):
+        control.sent.append((session, keys))
+
+    monkeypatch.setattr(
+        "moonphase.monitor.queries.personal_org_id_for_user_privileged", fake_org
+    )
+    monkeypatch.setattr("moonphase.monitor.queries.get_project", fake_project)
+    monkeypatch.setattr(
+        "moonphase.monitor.runtime.load_session_profile_privileged", fake_profile
+    )
+    monkeypatch.setattr("moonphase.monitor.sessions.ensure_session", fake_ensure)
+    monkeypatch.setattr("moonphase.monitor.sessions.capture_all_panes", next_panes)
+    monkeypatch.setattr("moonphase.monitor.sessions.send_keys", fake_send)
+    return control
+
+
+async def test_a_session_cut_off_mid_task_is_told_to_carry_on_once_it_is_ready(
+    monitor, resumable
+) -> None:
+    """Nothing is typed while Claude Code is still starting; the first sweep
+    that finds its input box sends the one message, and no later sweep sends
+    another."""
+    row = _row("one")
+
+    resumable.panes = [{}, {}]  # gone, and not back yet straight after resuming
+    await monitor._check_container(object(), "c-alpha", [row])
+    resumable.panes = [{"one": STARTING}]
+    await monitor._check_container(object(), "c-alpha", [row])
+    assert resumable.sent == []
+
+    resumable.panes = [{"one": READY}]
+    await monitor._check_container(object(), "c-alpha", [row])
+    resumable.panes = [{"one": READY}]
+    await monitor._check_container(object(), "c-alpha", [row])
+
+    assert resumable.sent == [("one", monitor_module.CONTINUE_PROMPT)]
+
+
+async def test_nothing_is_sent_unless_the_owner_turned_it_on(monitor, resumable) -> None:
+    """Off by default: carrying on unattended is the person's call."""
+    resumable.profile = _continuing_profile(enabled=False)
+    row = _row("one")
+
+    resumable.panes = [{}, {"one": READY}]
+    await monitor._check_container(object(), "c-alpha", [row])
+    resumable.panes = [{"one": READY}]
+    await monitor._check_container(object(), "c-alpha", [row])
+
+    assert resumable.sent == []
+
+
+async def test_a_session_that_was_not_working_is_left_to_wait(monitor, resumable) -> None:
+    """Finished, or waiting on a question: there is nothing to carry on with."""
+    row = {**_row("one"), "activity": "idle"}
+
+    resumable.panes = [{}, {"one": READY}]
+    await monitor._check_container(object(), "c-alpha", [row])
+    resumable.panes = [{"one": READY}]
+    await monitor._check_container(object(), "c-alpha", [row])
+
+    assert resumable.sent == []
+
+
+async def test_working_is_remembered_through_the_sweep_that_saw_the_container_down(
+    monitor, resumable, monkeypatch
+) -> None:
+    """A sweep that catches the container stopped records every session in
+    it as stopped, so when it is back the row no longer says "working". The
+    monitor has to have kept that itself."""
+
+    class _Stopped:
+        state = "exited"
+
+    async def stopped(_conn, _container):
+        return _Stopped()
+
+    async def running(_conn, _container):
+        return _Running()
+
+    async def no_reconcile(_self, _row, *, status, detail):
+        return None
+
+    monkeypatch.setattr(SessionMonitor, "_reconcile_project", no_reconcile)
+    monkeypatch.setattr("moonphase.monitor.docker_remote.inspect", stopped)
+    await monitor._check_container(object(), "c-alpha", [_row("one")])
+
+    monkeypatch.setattr("moonphase.monitor.docker_remote.inspect", running)
+    as_recorded = {**_row("one"), "activity": "stopped"}
+    resumable.panes = [{}, {}]
+    await monitor._check_container(object(), "c-alpha", [as_recorded])
+    resumable.panes = [{"one": READY}]
+    await monitor._check_container(object(), "c-alpha", [as_recorded])
+
+    assert resumable.sent == [("one", monitor_module.CONTINUE_PROMPT)]
+
+
+async def test_a_session_someone_else_started_in_the_meantime_is_not_told_anything(
+    monitor, resumable
+) -> None:
+    """If the session already existed when the monitor came to resume it, it
+    was not started with `--continue` here and may be a fresh conversation."""
+    resumable.created = False
+    row = _row("one")
+
+    resumable.panes = [{}, {"one": READY}]
+    await monitor._check_container(object(), "c-alpha", [row])
+    resumable.panes = [{"one": READY}]
+    await monitor._check_container(object(), "c-alpha", [row])
+
+    assert resumable.sent == []
+
+
+async def test_only_claude_code_sessions_are_told_to_carry_on(monitor, resumable) -> None:
+    """The setting sits with Claude Code, whose resume and input box have been
+    checked; another harness's session is resumed as before and left alone."""
+    row = {**_row("one"), "harness": "antigravity"}
+
+    resumable.panes = [{}, {"one": READY}]
+    await monitor._check_container(object(), "c-alpha", [row])
+    resumable.panes = [{"one": READY}]
+    await monitor._check_container(object(), "c-alpha", [row])
+
+    assert resumable.sent == []
+
+
+async def test_a_session_that_never_reaches_its_input_box_is_given_up_on(
+    monitor, resumable, monkeypatch
+) -> None:
+    """Something else is on screen for that long, so a person will be there
+    by the time it clears, and a late "carry on" would arrive out of context."""
+    monkeypatch.setattr(monitor_module, "CONTINUE_READY_SECONDS", -1.0)
+    row = _row("one")
+
+    resumable.panes = [{}, {}]
+    await monitor._check_container(object(), "c-alpha", [row])
+    resumable.panes = [{"one": READY}]
+    await monitor._check_container(object(), "c-alpha", [row])
+
+    assert resumable.sent == []
+
+
+async def test_a_second_restart_soon_after_is_not_carried_on_from_again(
+    monitor, resumable
+) -> None:
+    """The work itself may be what keeps bringing the container down."""
+    row = _row("one")
+    for _ in range(2):
+        resumable.panes = [{}, {}]
+        await monitor._check_container(object(), "c-alpha", [row])
+        resumable.panes = [{"one": READY}]
+        await monitor._check_container(object(), "c-alpha", [row])
+
+    assert len(resumable.sent) == 1
+
+
+def test_the_message_asks_for_a_check_before_anything_is_repeated() -> None:
+    """One line, since Enter sends it, and it must not invite the agent to
+    simply run again whatever it was in the middle of."""
+    prompt = monitor_module.CONTINUE_PROMPT
+
+    assert "\n" not in prompt
+    assert "already" in prompt and "Before you repeat" in prompt

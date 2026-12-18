@@ -148,7 +148,10 @@ export function Settings({ onClose, onSaved }: Props) {
         ) : tab === 'accounts' ? (
           <AccountsTab profile={profile} busy={busy} run={run} />
         ) : tab === 'harness' ? (
-          <HarnessSettingsTab profile={profile} busy={busy} run={run} />
+          <>
+            <ContinueAfterRestart profile={profile} busy={busy} run={run} />
+            <HarnessSettingsTab profile={profile} busy={busy} run={run} />
+          </>
         ) : tab === 'antigravity' ? (
           <>
             <AntigravitySettings profile={profile} busy={busy} run={run} />
@@ -1166,6 +1169,56 @@ function GitHubAccount({
 }
 
 // --- harness settings -------------------------------------------------------
+
+/**
+ * Whether a session cut off by a server restart is told to carry on.
+ *
+ * After a restart every session comes back by itself with its conversation
+ * reopened (`claude --continue`), and then waits, so an agent that was half way
+ * through a task sits there until someone notices. Off unless turned on: the
+ * step the restart cut off may already have happened, and trusting the agent
+ * to check before it repeats one is the person's call. Saves as it is ticked,
+ * and is read at the restart, so it covers sessions already running.
+ */
+function ContinueAfterRestart({
+  profile,
+  busy,
+  run,
+}: {
+  profile: WorkspaceProfile
+  busy: boolean
+  run: Runner
+}) {
+  const enabled = !!profile.continue_after_restart
+  return (
+    <div className="card inner">
+      <h3>After a server restart</h3>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={enabled}
+          disabled={busy}
+          onChange={(e) =>
+            void run(
+              () => api.setContinueAfterRestart(e.target.checked),
+              'Saved. It applies from the next restart.',
+            )
+          }
+        />
+        <span>
+          Continue interrupted work after a restart
+          <span className="hint">
+            Your sessions come back by themselves after a server restart, with the
+            conversation reopened, and then wait for you. With this on, a session that
+            was working when the server went down is told to carry on once Claude is
+            ready, and asked to check first whether the step it was in the middle of
+            already happened, so that a push or a migration is not done twice.
+          </span>
+        </span>
+      </label>
+    </div>
+  )
+}
 
 function HarnessSettingsTab({
   profile,

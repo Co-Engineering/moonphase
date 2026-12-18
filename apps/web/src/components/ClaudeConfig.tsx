@@ -245,6 +245,32 @@ export function SettingsEditor({ value, onChange }: SettingsProps) {
         </datalist>
       </label>
 
+      <h4>Usage limits</h4>
+      <label className="check">
+        <input
+          type="checkbox"
+          // Claude Code's own default is on, so a file without the key shows
+          // it ticked.
+          checked={doc.autoContinueAtUsageLimit !== false}
+          onChange={(event) =>
+            update({
+              ...doc,
+              // Written both ways, unlike the Co-Authored-By line below: the
+              // same form edits the project and session layers, and a session
+              // that wants this on has to be able to say so over a project
+              // that turned it off. Leaving the key out would only inherit.
+              autoContinueAtUsageLimit: event.target.checked,
+            })
+          }
+        />
+        <span>When a usage limit stops Claude, wait for it to reset and carry on</span>
+      </label>
+      <p className="muted small">
+        Claude Code’s own setting, which is on unless turned off. It only applies when
+        signed in with a Claude subscription. Off, Claude stops at the limit and
+        offers the wait as a choice instead.
+      </p>
+
       <h4>Housekeeping</h4>
       <label className="check">
         <input
@@ -287,6 +313,7 @@ export function SettingsEditor({ value, onChange }: SettingsProps) {
 const KNOWN_SETTINGS = [
   'permissions',
   'model',
+  'autoContinueAtUsageLimit',
   'includeCoAuthoredBy',
   'cleanupPeriodDays',
 ]

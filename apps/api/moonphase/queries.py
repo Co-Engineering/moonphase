@@ -1399,7 +1399,8 @@ async def get_profile(conn: AsyncConnection, org_id: UUID) -> dict[str, Any] | N
             select id, org_id, claude_settings_json, claude_md, mcp_json, skills_json,
                    env_vars, git_user_name, git_user_email,
                    antigravity_accept_terms, antigravity_trust_folders,
-                   antigravity_settings_json, created_at, updated_at
+                   antigravity_settings_json, continue_after_restart,
+                   created_at, updated_at
             from workspace_profiles
             where org_id = :org_id
             """
@@ -1442,7 +1443,8 @@ async def upsert_profile(
             returning id, org_id, claude_settings_json, claude_md, mcp_json, skills_json,
                       env_vars, git_user_name, git_user_email,
                       antigravity_accept_terms, antigravity_trust_folders,
-                      antigravity_settings_json, created_at, updated_at
+                      antigravity_settings_json, continue_after_restart,
+                      created_at, updated_at
             """
         ),
         {
@@ -1483,6 +1485,30 @@ async def set_antigravity_first_run(
             """
         ),
         {"org_id": org_id, "terms": accept_terms, "trust": trust_folders},
+    )
+    if result.first() is None:
+        raise PermissionError("Not allowed to edit this organization's profile.")
+
+
+async def set_continue_after_restart(
+    conn: AsyncConnection, org_id: UUID, *, enabled: bool
+) -> None:
+    """Whether to tell an agent cut off by a server restart to carry on.
+
+    Apart from `upsert_profile` for the same reason as the agy choices: that
+    writes everything on the settings screen, and this is saved on its own.
+    """
+    result = await conn.execute(
+        text(
+            """
+            insert into workspace_profiles (org_id, continue_after_restart)
+            values (:org_id, :enabled)
+            on conflict (org_id) do update set
+              continue_after_restart = excluded.continue_after_restart
+            returning id
+            """
+        ),
+        {"org_id": org_id, "enabled": enabled},
     )
     if result.first() is None:
         raise PermissionError("Not allowed to edit this organization's profile.")

@@ -211,6 +211,50 @@ describe('SettingsEditor', () => {
 
     expect(screen.getByText(/without asking/)).toBeTruthy()
   })
+
+  // Claude Code waits out a usage limit unless told not to, so an empty file
+  // shows the box ticked. Each change is written as true or false rather than
+  // by removing the key: the same form edits a project or a session, where
+  // leaving it out would inherit an "off" from the scope above.
+  it('turns waiting out a usage limit off and back on, writing the choice each time', () => {
+    const written: (string | null)[] = []
+    function Harness() {
+      const [value, setValue] = useState<string | null>('{"model":"claude-opus-5"}')
+      return (
+        <SettingsEditor
+          value={value}
+          onChange={(next) => {
+            written.push(next)
+            setValue(next)
+          }}
+        />
+      )
+    }
+    render(<Harness />)
+    const box = screen.getByRole('checkbox', { name: /usage limit stops Claude/ })
+    expect((box as HTMLInputElement).checked).toBe(true)
+
+    fireEvent.click(box)
+    expect(JSON.parse(written.at(-1) as string)).toEqual({
+      model: 'claude-opus-5',
+      autoContinueAtUsageLimit: false,
+    })
+
+    fireEvent.click(screen.getByRole('checkbox', { name: /usage limit stops Claude/ }))
+    expect(JSON.parse(written.at(-1) as string)).toEqual({
+      model: 'claude-opus-5',
+      autoContinueAtUsageLimit: true,
+    })
+    // The form shows it, so it is not listed among the keys it cannot edit.
+    expect(screen.queryByText(/kept as-is/)).toBeNull()
+  })
+
+  it('shows a usage-limit setting that was turned off as unticked', () => {
+    render(<SettingsEditor value={'{"autoContinueAtUsageLimit":false}'} onChange={vi.fn()} />)
+
+    const box = screen.getByRole('checkbox', { name: /usage limit stops Claude/ })
+    expect((box as HTMLInputElement).checked).toBe(false)
+  })
 })
 
 describe('McpEditor', () => {

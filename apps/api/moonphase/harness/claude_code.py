@@ -240,14 +240,117 @@ def _project_slug(workdir: str) -> str:
 # root is the wrong place for this. A more specific scope wins a scalar
 # setting; CLAUDE.md and MCP servers are additive; permission rules union with
 # the stricter decision winning, so a project-wide deny cannot be quietly
-# reopened by someone's own session settings.
+# reopened by someone's own session settings. The rest of `permissions`
+# follows the same idea: the strictest mode any layer asks for, a switch that
+# any layer turns off stays off, and extra directories union.
 
 _PERMISSION_DECISIONS = ("deny", "ask", "allow")  # most restrictive first
+
+# Claude Code's permission modes, most restrictive first. The set is the one
+# the 2.1.309 binary validates `defaultMode` against, where "manual" is
+# accepted as another name for "default". dontAsk refuses whatever the rules
+# do not already allow, so nothing else runs even with someone there to say
+# yes; plan runs nothing but reads until a person approves the plan; default
+# asks; acceptEdits stops asking about file edits; auto has a classifier
+# answer in place of a person; bypassPermissions asks about nothing.
+_PERMISSION_MODES = ("dontAsk", "plan", "default", "acceptEdits", "auto", "bypassPermissions")
+_MODE_ALIASES = {"manual": "default"}
+
+
+def _mode_rank(mode: str) -> int:
+    # A mode this list does not know ranks as the least restrictive. It cannot
+    # be told apart from a typo, and a typo must not displace a real mode some
+    # other layer chose.
+    mode = _MODE_ALIASES.get(mode, mode)
+    if mode in _PERMISSION_MODES:
+        return _PERMISSION_MODES.index(mode)
+    return len(_PERMISSION_MODES)
+
+
+def _turns_something_off(key: str) -> bool:
+    """A permissions key whose only job is to switch something off.
+
+    `disableBypassPermissionsMode` and `disableAutoMode` take the value
+    "disable"; `blockReadsOutsideWorkingDirectories` takes true, and Claude
+    Code's own description of it says true in any settings source wins.
+    """
+    return key.startswith("disable") or key == "blockReadsOutsideWorkingDirectories"
+
+
+def _switched_on(value: Any) -> bool:
+    return value is True or value == "disable"
+
+
+def _merge_permissions(blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Every layer's `permissions` as one, broadest layer first.
+
+    Rebuilding this from the allow/ask/deny lists alone dropped the mode and
+    the switches whenever a project or session had any config of its own, so
+    a project that asked for plan mode got the default instead.
+    """
+    decided: dict[str, str] = {}  # "Tool(pattern)" -> decision
+    mode: str | None = None
+    switches: dict[str, Any] = {}
+    directories: list[str] = []
+    rest: dict[str, Any] = {}
+
+    for permissions in blocks:
+        for decision in _PERMISSION_DECISIONS:
+            rules = permissions.get(decision)
+            if not isinstance(rules, list):
+                continue
+            for rule in rules:
+                if not isinstance(rule, str):
+                    continue
+                current = decided.get(rule)
+                if current is None or (
+                    _PERMISSION_DECISIONS.index(decision)
+                    < _PERMISSION_DECISIONS.index(current)
+                ):
+                    decided[rule] = decision
+
+        for key, value in permissions.items():
+            if key in _PERMISSION_DECISIONS:
+                continue
+            if key == "defaultMode":
+                if not isinstance(value, str) or not value:
+                    continue
+                # Strictly stricter, so that between two modes of the same
+                # rank the broader layer's spelling is the one kept.
+                if mode is None or _mode_rank(value) < _mode_rank(mode):
+                    mode = value
+            elif key == "additionalDirectories":
+                if not isinstance(value, list):
+                    continue
+                for directory in value:
+                    if isinstance(directory, str) and directory not in directories:
+                        directories.append(directory)
+            elif _turns_something_off(key):
+                # Once a layer has switched something off, a narrower one
+                # cannot switch it back on: a project that disables bypass
+                # mode means it for every session in it.
+                if not _switched_on(switches.get(key)):
+                    switches[key] = value
+            else:
+                # Anything else Claude Code adds later is a plain setting, and
+                # the more specific scope wins it, as at the top level.
+                rest[key] = value
+
+    merged: dict[str, Any] = {}
+    for rule, decision in decided.items():
+        merged.setdefault(decision, []).append(rule)
+    if mode is not None:
+        merged["defaultMode"] = mode
+    merged.update(switches)
+    if directories:
+        merged["additionalDirectories"] = directories
+    merged.update(rest)
+    return merged
 
 
 def _merge_settings_layers(layers: list[str | None]) -> str | None:
     merged: dict[str, Any] = {}
-    decided: dict[str, str] = {}  # "Tool(pattern)" -> decision
+    permission_blocks: list[dict[str, Any]] = []
 
     for index, raw in enumerate(layers):
         doc = parse_object(raw)
@@ -267,27 +370,12 @@ def _merge_settings_layers(layers: list[str | None]) -> str | None:
                 continue
             merged[key] = value
         permissions = doc.get("permissions")
-        if not isinstance(permissions, dict):
-            continue
-        for decision in _PERMISSION_DECISIONS:
-            rules = permissions.get(decision)
-            if not isinstance(rules, list):
-                continue
-            for rule in rules:
-                if not isinstance(rule, str):
-                    continue
-                current = decided.get(rule)
-                if current is None or (
-                    _PERMISSION_DECISIONS.index(decision)
-                    < _PERMISSION_DECISIONS.index(current)
-                ):
-                    decided[rule] = decision
+        if isinstance(permissions, dict):
+            permission_blocks.append(permissions)
 
-    if decided:
-        by_decision: dict[str, list[str]] = {}
-        for rule, decision in decided.items():
-            by_decision.setdefault(decision, []).append(rule)
-        merged["permissions"] = by_decision
+    permissions = _merge_permissions(permission_blocks)
+    if permissions:
+        merged["permissions"] = permissions
 
     return json.dumps(merged) if merged else None
 

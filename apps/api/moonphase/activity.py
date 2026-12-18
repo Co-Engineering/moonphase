@@ -105,6 +105,16 @@ def _input_box_showing(pane: str) -> bool:
     return sum(1 for line in tail if _RULE_LINE.fullmatch(line)) >= 2
 
 
+def ready_for_input(pane: str) -> bool:
+    """Whether the harness is at its own input box, so typing reaches the agent.
+
+    Its permission prompts, pickers and first-run screens each take the
+    bottom of the screen in place of the box until they are answered, and
+    text typed while one shows would go to that instead.
+    """
+    return _input_box_showing(pane)
+
+
 def _arrow_match(pane: str, signals: ActivitySignals) -> str | None:
     if not signals.arrow_key_patterns or _input_box_showing(pane):
         return None
