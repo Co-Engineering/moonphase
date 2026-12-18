@@ -8,7 +8,9 @@ reading carries over to a socket that has only just opened, and a pane that
 stops changing is reported idle even though nothing new was captured.
 
 The socket's own reader is here too, because the client's heartbeat depends on
-it: a ping must be answered, not taken as the client going away.
+it: a ping must be answered, not taken as the client going away. So is the
+first page's say-so that pinging is safe, because a client may meet a server
+from before the heartbeat.
 """
 
 from __future__ import annotations
@@ -18,7 +20,9 @@ import json
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
+from uuid import uuid4
 
 import pytest
 
@@ -32,6 +36,7 @@ from moonphase.routers.feedsocket import (
     _read_client,
     _still_for_at_open,
 )
+from moonphase.transcript import TranscriptPage
 
 CLAUDE = get_harness("claude_code")
 
@@ -300,3 +305,68 @@ async def test_a_ping_is_answered_rather_than_ending_the_feed() -> None:
     )
     await asyncio.wait_for(_read_client(socket), timeout=1)
     assert socket.sent == [{"type": "pong"}, {"type": "pong"}]
+
+
+# --- the page ----------------------------------------------------------------------
+
+
+class _FeedSocket(_ClientSocket):
+    """A client that is accepted, and hangs up as soon as it is read from."""
+
+    def __init__(self) -> None:
+        super().__init__([])
+        self.closed_with: int | None = None
+
+    async def accept(self) -> None:
+        pass
+
+    async def close(self, code: int = 1000) -> None:
+        self.closed_with = code
+
+
+async def test_the_first_page_tells_the_client_it_may_ping(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A server from before the heartbeat ends the feed on the first thing the
+    client sends, and the desktop app carries its own copy of the web app, so
+    a newer client can meet one. The client pings only once the page says it
+    may, so a server that answers pings has to say so."""
+    async def context(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(
+            project={"status": "running"},
+            harness="claude_code",
+            target=None,
+            container="container",
+        )
+
+    async def session_space(*_args: Any, **_kwargs: Any) -> tuple[object, dict[str, Any]]:
+        return object(), {"harness": "claude_code"}
+
+    async def connection(*_args: Any, **_kwargs: Any) -> None:
+        return None
+
+    async def read(*_args: Any, **_kwargs: Any) -> TranscriptPage:
+        return TranscriptPage(cursor="c1")
+
+    async def forever(*_args: Any, **_kwargs: Any) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(feedsocket.runtime, "load_project_context", context)
+    monkeypatch.setattr(feedsocket.runtime, "load_session_space", session_space)
+    monkeypatch.setattr(feedsocket.ssh.pool, "get", connection)
+    monkeypatch.setattr(feedsocket.transcript_reader, "read", read)
+    monkeypatch.setattr(feedsocket, "_stream_transcript", forever)
+    monkeypatch.setattr(feedsocket, "_stream_prompt", forever)
+
+    socket = _FeedSocket()
+    await asyncio.wait_for(
+        feedsocket.project_feed(
+            socket, uuid4(), session="main", principal=SimpleNamespace(claims={})
+        ),
+        timeout=1,
+    )
+
+    page = socket.sent[0]
+    assert page["type"] == "page"
+    assert page["cursor"] == "c1"
+    assert page["heartbeat"] is True

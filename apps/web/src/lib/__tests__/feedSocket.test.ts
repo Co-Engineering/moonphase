@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   HEARTBEAT_INTERVAL_MS,
+  HELD_AFTER_MS,
   PROBE_TIMEOUT_MS,
   RECONNECT_MAX_DELAY_MS,
   keepFeedSocket,
@@ -14,6 +15,8 @@ import {
  * changed networks went on showing a stale feed. These pin what replaced
  * that: it never stops trying, it notices a socket that died without a close
  * event, and it tries again at once when the page or the network comes back.
+ * Without asking a server every second, forever, when it accepts the socket
+ * and then fails, and without pinging a server too old to answer.
  */
 
 class FakeSocket {
@@ -47,6 +50,13 @@ class FakeSocket {
   open() {
     this.readyState = FakeSocket.OPEN
     this.onopen?.()
+  }
+
+  /** Opens, and sends the first page as the server does once it has reached
+   *  the container. */
+  up(heartbeat = true) {
+    this.open()
+    this.receive({ type: 'page', events: [], available: true, cursor: 'c1', heartbeat })
   }
 
   receive(message: unknown) {
@@ -131,20 +141,82 @@ describe('keeping the socket', () => {
 
     expect(FakeSocket.all).toHaveLength(9)
     expect(h.downs).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
-    latest().open()
+    latest().up()
     expect(h.onOpen).toHaveBeenCalledTimes(1)
     stop()
   })
 
-  it('starts counting again once a socket opens', async () => {
+  it('is live only once the server has sent its first page', async () => {
+    const h = handlers()
+    const stop = keepFeedSocket(url, h)
+    await vi.advanceTimersByTimeAsync(0)
+    // Open, but the server has not yet looked at the project or reached the
+    // container, and may still turn it away.
+    latest().open()
+    expect(h.onOpen).not.toHaveBeenCalled()
+
+    latest().receive({ type: 'page', events: [], heartbeat: true })
+    expect(h.onOpen).toHaveBeenCalledTimes(1)
+    expect(h.onMessage).toHaveBeenCalledWith({ type: 'page', events: [], heartbeat: true })
+    stop()
+  })
+
+  it('starts counting again once a connection has held for a while', async () => {
     const h = handlers()
     const stop = keepFeedSocket(url, h)
     await vi.advanceTimersByTimeAsync(0)
     latest().drop()
     await vi.advanceTimersByTimeAsync(RECONNECT_MAX_DELAY_MS)
-    latest().open()
+    latest().up()
+    await vi.advanceTimersByTimeAsync(HELD_AFTER_MS)
     latest().drop()
     expect(h.downs).toEqual([1, 1])
+    stop()
+  })
+
+  it.each([
+    ['could not reach the container', 4503],
+    ['fell over after accepting', 1000],
+  ])(
+    'waits longer each time a server that %s accepts the socket and closes it',
+    async (_why, code) => {
+      // The server accepts every socket before it has checked anything, so
+      // opening proves nothing. Counting an open as a success kept the wait
+      // at a second, and the Feed never fell back to polling.
+      const h = handlers()
+      const stop = keepFeedSocket(url, h)
+      await vi.advanceTimersByTimeAsync(0)
+
+      for (let i = 0; i < 5; i++) {
+        latest().open()
+        latest().receive({ type: 'error', message: 'Connection refused' })
+        latest().drop(code)
+        await vi.advanceTimersByTimeAsync(RECONNECT_MAX_DELAY_MS)
+      }
+      latest().open()
+      latest().drop(code)
+
+      expect(h.downs).toEqual([1, 2, 3, 4, 5, 6])
+      expect(h.onOpen).not.toHaveBeenCalled()
+      // After six in a row the next try is at least sixteen seconds off.
+      const sockets = FakeSocket.all.length
+      await vi.advanceTimersByTimeAsync(reconnectDelay(5, () => 0) - 1)
+      expect(FakeSocket.all).toHaveLength(sockets)
+      stop()
+    },
+  )
+
+  it('does not count a connection that dropped straight after its page as one that held', async () => {
+    const h = handlers()
+    const stop = keepFeedSocket(url, h)
+    await vi.advanceTimersByTimeAsync(0)
+    latest().up()
+    latest().drop()
+    await vi.advanceTimersByTimeAsync(RECONNECT_MAX_DELAY_MS)
+    latest().up()
+    await vi.advanceTimersByTimeAsync(HELD_AFTER_MS / 2)
+    latest().drop()
+    expect(h.downs).toEqual([1, 2])
     stop()
   })
 
@@ -218,7 +290,7 @@ describe('the heartbeat', () => {
     const stop = keepFeedSocket(url, h)
     await vi.advanceTimersByTimeAsync(0)
     const socket = latest()
-    socket.open()
+    socket.up()
 
     for (let i = 1; i <= 3; i++) {
       await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS)
@@ -235,7 +307,7 @@ describe('the heartbeat', () => {
     const stop = keepFeedSocket(url, h)
     await vi.advanceTimersByTimeAsync(0)
     const silent = latest()
-    silent.open()
+    silent.up()
 
     await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS)
     expect(silent.pings()).toBe(1)
@@ -244,6 +316,41 @@ describe('the heartbeat', () => {
     expect(silent.closed).toBe(true)
     expect(h.downs).toEqual([1])
     expect(FakeSocket.all).toHaveLength(2)
+    stop()
+  })
+
+  it('never pings a server that did not say it answers pings', async () => {
+    // A server from before the heartbeat ends the feed on the first thing the
+    // client sends. The desktop app carries its own copy of the web app, so
+    // it can be talking to one, and a ping would cost a reload every ten
+    // seconds.
+    const h = handlers()
+    const stop = keepFeedSocket(url, h)
+    await vi.advanceTimersByTimeAsync(0)
+    const socket = latest()
+    socket.up(false)
+
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 6)
+    window.dispatchEvent(new Event('online'))
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS)
+
+    expect(socket.pings()).toBe(0)
+    expect(socket.closed).toBe(false)
+    expect(FakeSocket.all).toHaveLength(1)
+    stop()
+  })
+
+  it('does not ping before the first page says it may', async () => {
+    const h = handlers()
+    const stop = keepFeedSocket(url, h)
+    await vi.advanceTimersByTimeAsync(0)
+    const socket = latest()
+    socket.open()
+
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_INTERVAL_MS * 3)
+    expect(socket.pings()).toBe(0)
+    expect(socket.closed).toBe(false)
     stop()
   })
 })
@@ -303,7 +410,7 @@ describe('waking up', () => {
     const stop = keepFeedSocket(url, h)
     await vi.advanceTimersByTimeAsync(0)
     const socket = latest()
-    socket.open()
+    socket.up()
 
     window.dispatchEvent(new Event('online'))
     expect(socket.pings()).toBe(1)
@@ -320,7 +427,7 @@ describe('waking up', () => {
     const stop = keepFeedSocket(url, h)
     await vi.advanceTimersByTimeAsync(0)
     const asleep = latest()
-    asleep.open()
+    asleep.up()
 
     document.dispatchEvent(new Event('visibilitychange'))
     await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS)
@@ -341,7 +448,7 @@ describe('waking up', () => {
     await vi.advanceTimersByTimeAsync(0)
     expect(FakeSocket.all).toHaveLength(1)
 
-    opening.open()
+    opening.up()
     await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS)
     expect(FakeSocket.all).toHaveLength(1)
     stop()
@@ -356,6 +463,24 @@ describe('waking up', () => {
     document.dispatchEvent(new Event('visibilitychange'))
     await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS)
 
+    expect(stuck.closed).toBe(true)
+    expect(FakeSocket.all).toHaveLength(2)
+    stop()
+  })
+
+  it('replaces a socket that opened but never sent its page', async () => {
+    // It cannot be pinged yet: until the page, the client does not know
+    // whether the server would answer or hang up.
+    const h = handlers()
+    const stop = keepFeedSocket(url, h)
+    await vi.advanceTimersByTimeAsync(0)
+    const stuck = latest()
+    stuck.open()
+
+    document.dispatchEvent(new Event('visibilitychange'))
+    await vi.advanceTimersByTimeAsync(PROBE_TIMEOUT_MS)
+
+    expect(stuck.pings()).toBe(0)
     expect(stuck.closed).toBe(true)
     expect(FakeSocket.all).toHaveLength(2)
     stop()

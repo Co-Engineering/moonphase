@@ -101,6 +101,12 @@ tickets, and is what the feed and preview sockets below still use:
 ws(s)://<host>/ws/projects/{project_id}/feed?session=<name>&token=<jwt>
 ```
 
+The feed's first frame is a `page` of history. When that page carries
+`"heartbeat": true`, the client may send `{"type": "ping"}` and gets
+`{"type": "pong"}` back. Servers from before the heartbeat leave the flag out and
+end the feed on anything the client sends, so a client should only ping once it
+has seen the flag.
+
 ## MCP server OAuth
 
 Relays an MCP server's own OAuth flow through a running session — see

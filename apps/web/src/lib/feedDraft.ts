@@ -9,6 +9,10 @@
  *
  * Every access is wrapped: storage can be full, or unavailable in private
  * browsing, and losing a draft must never break the Feed.
+ *
+ * The key names no person, so drafts are forgotten on signing out (see
+ * `forgetDrafts`); on a shared computer the next person to sign in would
+ * otherwise find them in sessions they can open.
  */
 
 const PREFIX = 'moonphase.feedDraft'
@@ -33,5 +37,21 @@ export function writeDraft(projectId: string, session: string, text: string): vo
     else window.localStorage.removeItem(keyFor(projectId, session))
   } catch {
     // Full or unavailable. The draft still lives as long as the Feed does.
+  }
+}
+
+/** Forgets every draft kept on this device, for every project and session. */
+export function forgetDrafts(): void {
+  try {
+    const storage = window.localStorage
+    const keys: string[] = []
+    for (let i = 0; i < storage.length; i++) {
+      const key = storage.key(i)
+      if (key?.startsWith(`${PREFIX}:`)) keys.push(key)
+    }
+    // Collected first: removing while walking the keys shifts the indices.
+    for (const key of keys) storage.removeItem(key)
+  } catch {
+    // Unavailable, in which case nothing was kept to forget.
   }
 }

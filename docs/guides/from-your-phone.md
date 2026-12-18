@@ -74,12 +74,21 @@ silently while the phone was locked is replaced rather than trusted. If the conn
 stays down for more than a moment, the feed checks for updates every few seconds and
 says *Live updates unavailable*. It goes live again as soon as the connection is back.
 
+If Moonphase itself cannot reach the project's server, the feed waits a little longer
+between each try, up to half a minute, rather than asking every second. A desktop app
+connected to a Moonphase server older than the app does not run the ten-second check,
+because those servers end the feed when asked; it still reconnects when the connection
+drops or you come back to the app.
+
 ### Drafts
 
 A message you have started but not sent stays in the box. Each session keeps its own, on
 that device, so switching sessions, flipping to the Terminal or the phone closing the app
 in the background does not lose it. Sending it clears it. Tapping an answer to a question
 does not.
+
+Signing out forgets every draft on the device, so the next person to sign in on a shared
+computer does not find yours. A session shared with you to watch never shows a draft.
 
 ## Send a photo
 

@@ -1,6 +1,7 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Feed } from '../Feed'
+import { readDraft, writeDraft } from '../../lib/feedDraft'
 
 Element.prototype.scrollIntoView = vi.fn()
 URL.createObjectURL = vi.fn(() => 'blob:test')
@@ -48,6 +49,24 @@ function stubServer(answerStatus = 204) {
   return answered
 }
 
+/** Like `stubServer`, but every answer waits until the test lets it land. */
+function stubSlowServer() {
+  const landing: Array<() => void> = []
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: RequestInfo | URL) => {
+      if (String(input).includes('/feed/answer')) {
+        return new Promise<Response>((resolve) => {
+          landing.push(() => resolve(new Response(null, { status: 204 })))
+        })
+      }
+      return json({ ticket: 't' })
+    }),
+  )
+  vi.stubGlobal('WebSocket', StubSocket)
+  return landing
+}
+
 const field = () => screen.getByRole('textbox') as HTMLTextAreaElement
 
 beforeEach(() => window.localStorage.clear())
@@ -62,7 +81,8 @@ afterEach(() => {
  * The draft used to be React state. Switching sessions remounts the Feed, and
  * a phone evicts a backgrounded home-screen app whenever it likes, so a
  * half-written message vanished with either. It is kept per session now, and
- * cleared only once it has actually been sent.
+ * cleared once it has been sent, but not left in storage while it is on its
+ * way, where it could come back and be sent twice.
  */
 describe('the draft in the compose box', () => {
   it('is still there when the Feed is opened again', () => {
@@ -110,6 +130,48 @@ describe('the draft in the compose box', () => {
 
     expect(await screen.findByText('The session is not running.')).toBeInTheDocument()
     expect(field().value).toBe('run the tests')
+    // And kept in storage too, for when the Feed is next opened.
+    expect(readDraft('p1', 's1')).toBe('run the tests')
+  })
+
+  it('is not left in storage while the message is on its way', async () => {
+    // A phone can put the app away once the message has reached the agent
+    // but before the answer comes back. A draft still stored then would look
+    // unsent when the app reopened, and be sent again.
+    const landing = stubSlowServer()
+    const { unmount } = render(<Feed projectId="p1" session="s1" running />)
+    fireEvent.change(field(), { target: { value: 'run the tests' } })
+    fireEvent.keyDown(field(), { key: 'Enter' })
+    await waitFor(() => expect(landing).toHaveLength(1))
+    unmount()
+
+    render(<Feed projectId="p1" session="s1" running />)
+    expect(field().value).toBe('')
+    landing[0]()
+  })
+
+  it('of another session is left alone by a send that lands after switching to it', async () => {
+    const landing = stubSlowServer()
+    writeDraft('p1', 's2', 'for the second')
+    const { rerender } = render(<Feed projectId="p1" session="s1" running />)
+    fireEvent.change(field(), { target: { value: 'for the first' } })
+    fireEvent.keyDown(field(), { key: 'Enter' })
+    await waitFor(() => expect(landing).toHaveLength(1))
+
+    rerender(<Feed projectId="p1" session="s2" running />)
+    expect(field().value).toBe('for the second')
+    await act(async () => landing[0]())
+
+    expect(field().value).toBe('for the second')
+    expect(readDraft('p1', 's2')).toBe('for the second')
+  })
+
+  it('is not shown to someone who can only watch', () => {
+    // They could not send it, and on a shared device it may not be theirs.
+    stubServer()
+    writeDraft('p1', 's1', 'something private')
+    render(<Feed projectId="p1" session="s1" running readOnly />)
+    expect(field().value).toBe('')
   })
 
   it('survives answering a question that appeared while it was being written', async () => {

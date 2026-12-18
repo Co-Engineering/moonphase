@@ -32,6 +32,26 @@ class StubSocket {
 
 const latest = () => StubSocket.all[StubSocket.all.length - 1]
 
+/** What the server sends a socket, in order, before closing it or not. */
+function serve(...messages: Record<string, unknown>[]) {
+  act(() => {
+    const socket = latest()
+    socket.readyState = 1
+    socket.onopen?.()
+    for (const message of messages) socket.onmessage?.({ data: JSON.stringify(message) })
+  })
+}
+
+const PAGE = { type: 'page', events: [], available: true, cursor: 'c1' }
+
+const polled = {
+  events: [],
+  cursor: 'c1',
+  available: true,
+  activity: 'working',
+  prompt: null,
+} as unknown as FeedPage
+
 async function elapse(ms: number) {
   await act(async () => {
     await vi.advanceTimersByTimeAsync(ms)
@@ -58,13 +78,7 @@ afterEach(() => {
  */
 describe('the live connection', () => {
   it('polls while the socket is down, and goes back to live when it returns', async () => {
-    const poll = vi.spyOn(api, 'feed').mockResolvedValue({
-      events: [],
-      cursor: 'c1',
-      available: true,
-      activity: 'working',
-      prompt: null,
-    } as unknown as FeedPage)
+    const poll = vi.spyOn(api, 'feed').mockResolvedValue(polled)
 
     render(<Feed projectId="p1" session="s1" running />)
     await elapse(0)
@@ -84,15 +98,66 @@ describe('the live connection', () => {
     const sockets = StubSocket.all.length
     await elapse(RECONNECT_MAX_DELAY_MS)
     expect(StubSocket.all.length).toBe(sockets + 1)
-    act(() => {
-      latest().readyState = 1
-      latest().onopen?.()
-    })
+    serve(PAGE)
     expect(screen.getByText('Live')).toBeInTheDocument()
 
-    const polled = poll.mock.calls.length
+    const calls = poll.mock.calls.length
     await elapse(10_000)
-    expect(poll.mock.calls.length).toBe(polled)
+    expect(poll.mock.calls.length).toBe(calls)
+  })
+
+  it('falls back to polling when the server keeps accepting the socket and then closing it', async () => {
+    // What a server does when it cannot reach the container over SSH: it
+    // accepts, says why, and closes. Each open used to count as a fresh
+    // start, so the socket was retried every second and polling never began.
+    const poll = vi.spyOn(api, 'feed').mockResolvedValue(polled)
+    render(<Feed projectId="p1" session="s1" running />)
+    await elapse(0)
+
+    for (let i = 0; i < 3; i++) {
+      serve({ type: 'error', message: 'Connection refused' })
+      act(() => latest().onclose?.({ code: 4503 }))
+      await elapse(i < 2 ? RECONNECT_MAX_DELAY_MS : 0)
+    }
+
+    expect(StubSocket.all).toHaveLength(3)
+    expect(poll).toHaveBeenCalled()
+    expect(screen.queryByText('Live')).not.toBeInTheDocument()
+  })
+
+  it('polls once at a time when a slow poll outlives the socket coming back and going again', async () => {
+    // The poll still in flight when the socket returned used to carry on
+    // once polling restarted, and two loops then polled side by side.
+    let answerFirst: (page: FeedPage) => void = () => {}
+    const poll = vi
+      .spyOn(api, 'feed')
+      .mockImplementationOnce(
+        () =>
+          new Promise<FeedPage>((resolve) => {
+            answerFirst = resolve
+          }),
+      )
+      .mockResolvedValue(polled)
+    render(<Feed projectId="p1" session="s1" running />)
+    await elapse(0)
+    for (let i = 0; i < 2; i++) {
+      act(() => latest().onclose?.({ code: 1006 }))
+      await elapse(RECONNECT_MAX_DELAY_MS)
+    }
+    act(() => latest().onclose?.({ code: 1006 }))
+    await elapse(0)
+    expect(poll).toHaveBeenCalledTimes(1)
+
+    // Back, which stops the polling, and gone again at once, which starts it.
+    await elapse(RECONNECT_MAX_DELAY_MS)
+    serve(PAGE)
+    act(() => latest().onclose?.({ code: 1006 }))
+    await elapse(0)
+    expect(poll).toHaveBeenCalledTimes(2)
+
+    await act(async () => answerFirst(polled))
+    await elapse(3000)
+    expect(poll).toHaveBeenCalledTimes(3)
   })
 
   it('shows a finished session as finished, not as working', async () => {

@@ -11,7 +11,17 @@
  * went to sleep, or when it changed networks, can look open afterwards and
  * never fire a close event. So the socket is pinged every ten seconds, like
  * the Terminal's, and probed straight away on waking, and one that does not
- * answer is replaced rather than waited on.
+ * answer is replaced rather than waited on. Only once the server's first page
+ * says it answers pings, though: a server from before the heartbeat ends the
+ * feed on the first thing the client sends, and the desktop app carries its
+ * own copy of this code, so it can be talking to one of those.
+ *
+ * A socket opening proves little. The server accepts it before it has looked
+ * at the project or reached the container, and closes it again if either
+ * fails. So the feed counts as live only once the first page arrives, and the
+ * backoff starts again from the top only once a connection has held for a
+ * while; otherwise a server that accepts and then fails would be asked again
+ * every second for as long as the Feed is open.
  */
 
 // Same as the Terminal's: well inside how long a person waits before
@@ -27,6 +37,11 @@ export const PROBE_TIMEOUT_MS = 4_000
 // down, short enough that a phone back in coverage is live again soon.
 export const RECONNECT_MAX_DELAY_MS = 30_000
 const RECONNECT_BASE_DELAY_MS = 1_000
+
+// How long a connection must stay up before a drop counts as a fresh start
+// rather than one more failure in a row. Longer than a server that accepts,
+// sends a page and then falls over takes to fall over.
+export const HELD_AFTER_MS = 10_000
 
 /**
  * How long to wait before the next try, after `failures` failures in a row.
@@ -45,7 +60,9 @@ export function reconnectDelay(failures: number, random: () => number = Math.ran
 }
 
 export interface FeedSocketHandlers {
-  /** The socket opened, for the first time or again after a drop. */
+  /** The feed is live: the server has sent its first page, for the first
+   *  time or again after a drop. Called just before that page is passed to
+   *  `onMessage`. */
   onOpen: () => void
   /** A message from the server. Pongs are handled here and not passed on. */
   onMessage: (message: Record<string, unknown>) => void
@@ -96,15 +113,25 @@ export function keepFeedSocket(
   let fetchingUrl = false
   let failures = 0
   let retryTimer: number | undefined
-  // The next heartbeat while a socket is open, or the deadline for one that
-  // is still opening when the page wakes.
+  // Whether the current socket has sent its first page, and whether that
+  // page said the server answers pings.
+  let up = false
+  let heartbeat = false
+  // The next heartbeat while a socket is up, or the deadline for one that is
+  // still coming up when the page wakes.
   let beatTimer: number | undefined
   let awaitingPong = false
+  let heldTimer: number | undefined
 
-  const stopHeartbeat = () => {
+  /** Forgets everything about the current socket but the socket itself. */
+  const reset = () => {
     window.clearTimeout(beatTimer)
     beatTimer = undefined
+    window.clearTimeout(heldTimer)
+    heldTimer = undefined
     awaitingPong = false
+    up = false
+    heartbeat = false
   }
 
   const ping = (live: WebSocket): boolean => {
@@ -130,7 +157,7 @@ export function keepFeedSocket(
   const replace = () => {
     const dead = socket
     socket = null
-    stopHeartbeat()
+    reset()
     if (dead) retire(dead)
     failures += 1
     handlers.onDown(failures)
@@ -174,14 +201,6 @@ export function keepFeedSocket(
     }
     socket = next
 
-    next.onopen = () => {
-      if (socket !== next) return
-      failures = 0
-      awaitingPong = false
-      scheduleBeat(next, HEARTBEAT_INTERVAL_MS)
-      handlers.onOpen()
-    }
-
     next.onmessage = (event) => {
       if (socket !== next) return
       let message: unknown
@@ -197,13 +216,24 @@ export function keepFeedSocket(
         awaitingPong = false
         return
       }
+      if (record.type === 'page' && !up) {
+        up = true
+        heartbeat = record.heartbeat === true
+        window.clearTimeout(beatTimer)
+        beatTimer = undefined
+        if (heartbeat) scheduleBeat(next, HEARTBEAT_INTERVAL_MS)
+        heldTimer = window.setTimeout(() => {
+          if (socket === next) failures = 0
+        }, HELD_AFTER_MS)
+        handlers.onOpen()
+      }
       handlers.onMessage(record)
     }
 
     next.onclose = (event) => {
       if (socket !== next) return
       socket = null
-      stopHeartbeat()
+      reset()
       if (isRefusal(event.code)) {
         handlers.onRefused(event.code)
         return
@@ -226,7 +256,14 @@ export function keepFeedSocket(
     }
     const live = socket
     if (!live) return
-    if (live.readyState === WebSocket.OPEN) {
+    if (live.readyState !== WebSocket.OPEN && live.readyState !== WebSocket.CONNECTING) {
+      replace()
+      return
+    }
+    if (up) {
+      // A server that does not answer pings cannot be asked without ending
+      // the feed. Its socket is trusted until it closes, as it always was.
+      if (!heartbeat) return
       if (!awaitingPong && !ping(live)) {
         replace()
         return
@@ -236,15 +273,11 @@ export function keepFeedSocket(
       scheduleBeat(live, PROBE_TIMEOUT_MS)
       return
     }
-    if (live.readyState !== WebSocket.CONNECTING) {
-      replace()
-      return
-    }
-    // Still opening, possibly since before the phone slept. It gets as long
-    // as an open socket gets to answer.
+    // Still coming up, possibly since before the phone slept. It gets as long
+    // to send its page as a live socket gets to answer a ping.
     window.clearTimeout(beatTimer)
     beatTimer = window.setTimeout(() => {
-      if (socket === live && live.readyState !== WebSocket.OPEN) replace()
+      if (socket === live && !up) replace()
     }, PROBE_TIMEOUT_MS)
   }
 
@@ -261,7 +294,7 @@ export function keepFeedSocket(
     window.removeEventListener('online', wake)
     document.removeEventListener('visibilitychange', onVisibilityChange)
     window.clearTimeout(retryTimer)
-    stopHeartbeat()
+    reset()
     if (socket) retire(socket)
     socket = null
   }

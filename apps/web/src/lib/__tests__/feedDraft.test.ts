@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { readDraft, writeDraft } from '../feedDraft'
+import { forgetDrafts, readDraft, writeDraft } from '../feedDraft'
 
 /**
  * Drafts live in localStorage so they outlast the Feed. Storage is not always
@@ -31,6 +31,27 @@ describe('a Feed draft in storage', () => {
       throw new Error('SecurityError')
     })
     expect(readDraft('p1', 's1')).toBe('')
+  })
+
+  it('is forgotten with every other draft, and nothing else, on signing out', () => {
+    // The key names no person, so on a shared computer the next person to
+    // sign in would find them.
+    writeDraft('p1', 's1', 'first')
+    writeDraft('p2', 's2', 'second')
+    window.localStorage.setItem('moonphase.host', 'https://moonphase.example.test')
+
+    forgetDrafts()
+
+    expect(readDraft('p1', 's1')).toBe('')
+    expect(readDraft('p2', 's2')).toBe('')
+    expect(window.localStorage.getItem('moonphase.host')).toBe('https://moonphase.example.test')
+  })
+
+  it('is quietly not forgotten when storage cannot be read', () => {
+    vi.spyOn(window.localStorage, 'key').mockImplementation(() => {
+      throw new Error('SecurityError')
+    })
+    expect(() => forgetDrafts()).not.toThrow()
   })
 
   it('is quietly not kept when storage cannot be written', () => {

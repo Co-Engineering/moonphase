@@ -381,6 +381,11 @@ async def project_feed(
             "events": [e.to_dict() for e in page.events],
             "available": page.available,
             "cursor": page.cursor,
+            # Tells the client it may ping. A server from before the heartbeat
+            # ends the feed on the first thing the client sends, and the
+            # desktop app carries its own copy of the web app, so a newer
+            # client can be talking to one of those.
+            "heartbeat": True,
         },
     )
 

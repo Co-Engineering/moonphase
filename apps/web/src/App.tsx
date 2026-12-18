@@ -36,6 +36,7 @@ import {
   SessionAccountSwitcher,
 } from './components/AccountPicker'
 import { readSoundAlertPreference } from './lib/soundAlertPreference'
+import { forgetDrafts } from './lib/feedDraft'
 import { justStartedWaiting } from './lib/sessionActivity'
 import { Logo } from './components/Logo'
 import { ProjectTerminal } from './components/Terminal'
@@ -97,7 +98,13 @@ export function App() {
       setSession(data.session)
       setReady(true)
     })
-    supabase.auth.onAuthStateChange((_event, updated) => setSession(updated))
+    supabase.auth.onAuthStateChange((event, updated) => {
+      // Unsent Feed drafts are kept by project and session, not by person, so
+      // on a shared computer the next person to sign in would find them.
+      // Here rather than at the button, so a sign-out from anywhere counts.
+      if (event === 'SIGNED_OUT') forgetDrafts()
+      setSession(updated)
+    })
   }, [])
 
   useEffect(() => {

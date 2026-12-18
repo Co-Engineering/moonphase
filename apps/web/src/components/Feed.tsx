@@ -232,20 +232,21 @@ export function Feed({
   // The unsent message, kept in storage per session (see feedDraft.ts) so it
   // survives switching sessions and the phone evicting the app. Reloaded
   // during render when the session changes under a mounted Feed, so the
-  // first frame never shows the previous session's draft.
+  // first frame never shows the previous session's draft. Held together with
+  // the session it belongs to, so a send that finishes after a switch clears
+  // only its own. Someone who can only watch cannot send a draft, and on a
+  // shared device the one stored here may not be theirs, so it is not shown.
   const draftKey = `${projectId}:${session}`
-  const [message, setMessageState] = useState(() => readDraft(projectId, session))
-  const [draftFor, setDraftFor] = useState(draftKey)
-  if (draftFor !== draftKey) {
-    setDraftFor(draftKey)
-    setMessageState(readDraft(projectId, session))
-  }
+  const storedDraft = () => (readOnly ? '' : readDraft(projectId, session))
+  const [draft, setDraft] = useState(() => ({ key: draftKey, text: storedDraft() }))
+  if (draft.key !== draftKey) setDraft({ key: draftKey, text: storedDraft() })
+  const message = draft.text
   const setMessage = useCallback(
     (text: string) => {
-      setMessageState(text)
+      setDraft({ key: draftKey, text })
       writeDraft(projectId, session, text)
     },
-    [projectId, session],
+    [draftKey, projectId, session],
   )
   const [sending, setSending] = useState(false)
   const [attachments, setAttachments] = useState<Attachment[]>([])
@@ -351,6 +352,11 @@ export function Feed({
     let pollTimer: number | undefined
     let quietTimer: number | undefined
     let polling = false
+    // Moves on whenever polling starts or stops. A poll still in flight from
+    // an earlier round, which can outlive a stop and the start after it, sees
+    // that it is no longer wanted and neither applies its answer nor goes on
+    // polling beside the round that replaced it.
+    let pollRound = 0
     let cursor = ''
 
     /**
@@ -362,16 +368,17 @@ export function Feed({
     const startPolling = () => {
       if (polling) return
       polling = true
+      const round = ++pollRound
       setJustWentQuiet(true)
       window.clearTimeout(quietTimer)
       quietTimer = window.setTimeout(() => setJustWentQuiet(false), 4000)
       const tick = async () => {
-        if (disposedRef.current || !polling) return
+        if (disposedRef.current || round !== pollRound) return
         try {
           const page = await api.feed(projectId, session, cursor || undefined)
           // The socket came back while this was in flight, and what it said
           // is newer than this.
-          if (!polling) return
+          if (round !== pollRound) return
           cursor = page.cursor
           setAvailable(page.available)
           setActivity(page.activity)
@@ -379,7 +386,7 @@ export function Feed({
           setEvents((current) => merge(current, page.events))
           setError(null)
         } catch (err) {
-          if (!polling) return
+          if (round !== pollRound) return
           setError(err instanceof Error ? err.message : String(err))
         }
         pollTimer = window.setTimeout(tick, 3000)
@@ -389,6 +396,7 @@ export function Feed({
 
     const stopPolling = () => {
       polling = false
+      pollRound += 1
       window.clearTimeout(pollTimer)
     }
 
@@ -485,9 +493,21 @@ export function Feed({
   // Sending what was typed is what clears the draft. Tapping an option does
   // not, so a message started before a question appeared is still there once
   // the question has been answered.
+  //
+  // The stored copy goes as the send starts, not once it lands. A phone can
+  // put the app away after the message has reached the agent but before the
+  // answer is back, and a draft still there when it reopened would look
+  // unsent and be sent twice. It is put back if the send fails.
   const sendMessage = useCallback(async () => {
-    if (await send(message, attachments)) setMessage('')
-  }, [send, message, attachments, setMessage])
+    const key = draftKey
+    const text = message
+    writeDraft(projectId, session, '')
+    if (await send(text, attachments)) {
+      setDraft((current) => (current.key === key ? { key, text: '' } : current))
+    } else {
+      writeDraft(projectId, session, text)
+    }
+  }, [send, message, attachments, draftKey, projectId, session])
 
   // An edit awaiting approval: show its diff with the question, so the answer
   // is made on the change rather than on a file name.
