@@ -30,7 +30,10 @@ You can add more accounts later — see [more than one account](#more-than-one-a
     surfaces the URL for you to open, and types the code back.
 
     Your subscription is yours: every session runs on the account of the person who owns
-    it, and sharing a project never shares the account behind it.
+    it, and Moonphase never starts your session on someone else's. Everyone in a shared
+    project can still read the sign-in your session keeps, because every session there
+    runs as the same user; see
+    [what a shared project does not separate](../guides/sharing.md#what-a-shared-project-does-not-separate).
 
 === "API key"
 

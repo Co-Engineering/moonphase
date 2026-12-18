@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 from fastapi import APIRouter, Depends, FastAPI
 from fastapi.dependencies.models import Dependant
+from fastapi.testclient import TestClient
 from starlette.routing import Mount, WebSocketRoute
 
 from moonphase import main
@@ -49,7 +50,12 @@ PUBLIC_ROUTES: dict[str, str] = {
     "GET /api/health": "liveness for the proxy and for whoever is debugging an install",
     "GET /api/config": "how a client that only has an address finds this instance's auth",
     "GET /api/setup": f"whether to show the setup screen; {_BEFORE_SIGN_IN}",
-    "GET /api/setup/methods": f"which sign-in buttons to draw; {_BEFORE_SIGN_IN}",
+    "GET /api/setup/methods": (
+        f"which sign-in buttons to draw; {_BEFORE_SIGN_IN}. It also hands anyone the "
+        "admin form's SMTP host, user and sender, OAuth client IDs and setup problems, "
+        "which should move behind an admin route once the desktop app's bundled admin "
+        "screen reads from one (an older build would show them blank and save blanks)"
+    ),
     "GET /api/setup/signup-allowed": "asked by Caddy for each signup, which has no account yet",
     "GET /api/setup/tls-allowed": "asked by Caddy before it obtains a certificate",
     "GET /api/profile/github/available": (
@@ -67,15 +73,22 @@ PUBLIC_ROUTES: dict[str, str] = {
 }
 
 
-def _served_routes(app: FastAPI) -> dict[str, Dependant | None]:
-    """Every route the app serves, named "METHOD /path", with its dependency tree.
+Served = dict[str, list[Dependant | None]]
+
+
+def _served_routes(app: FastAPI) -> Served:
+    """Every route the app serves, named "METHOD /path", with its dependency trees.
 
     Walking `app.routes` directly saw nothing at all: FastAPI 0.141 keeps an
     included router as one nested entry instead of copying its routes up, so
     every check here passed over an empty list. `iter_route_contexts` is what
     FastAPI's own OpenAPI generation uses to see through that nesting.
+
+    A name can be registered more than once, so each keeps every registration.
+    Starlette answers with the first, and a walk that kept only the last let an
+    open route hide behind an authenticated duplicate registered after it.
     """
-    served: dict[str, Dependant | None] = {}
+    served: Served = {}
     for context in iter_route_contexts(app.routes):
         original = getattr(context, "original_route", context)
         # An included router's WebSocket is rebuilt with the router's prefix and
@@ -83,15 +96,21 @@ def _served_routes(app: FastAPI) -> dict[str, Dependant | None]:
         route = getattr(context, "starlette_route", None) or context
         dependant = getattr(route, "dependant", None)
         if isinstance(original, WebSocketRoute):
-            served[f"WEBSOCKET {route.path}"] = dependant
+            served.setdefault(f"WEBSOCKET {route.path}", []).append(dependant)
         elif isinstance(original, Mount):
             # Whatever is mounted is a whole app this walk cannot see into, so
             # it is open until someone lists it.
-            served[f"MOUNT {route.path}"] = None
+            served.setdefault(f"MOUNT {route.path}", []).append(None)
         else:
-            # HEAD is GET without the body, added by Starlette on its own.
-            for method in sorted(set(getattr(route, "methods", None) or ()) - {"HEAD"}):
-                served[f"{method} {route.path}"] = dependant
+            # A route that names no methods answers every one of them.
+            methods = set(getattr(route, "methods", None) or {"ANY"})
+            # Starlette adds HEAD to a GET route on its own, as GET without the
+            # body, so it is the GET's to account for. A route asking for HEAD
+            # and nothing else is a handler of its own and has to be walked.
+            if "GET" in methods:
+                methods.discard("HEAD")
+            for method in sorted(methods):
+                served.setdefault(f"{method} {route.path}", []).append(dependant)
     return served
 
 
@@ -104,12 +123,21 @@ def _asks_who_is_calling(dependant: Dependant | None) -> bool:
     )
 
 
-def _unauthenticated(served: dict[str, Dependant | None]) -> set[str]:
-    return {name for name, dependant in served.items() if not _asks_who_is_calling(dependant)}
+def _unauthenticated(served: Served) -> set[str]:
+    """Names where any registration answers without asking.
+
+    Any rather than the first: a duplicate that Starlette never reaches today
+    is reached the moment the routers are included in another order.
+    """
+    return {
+        name
+        for name, dependants in served.items()
+        if not all(_asks_who_is_calling(dependant) for dependant in dependants)
+    }
 
 
 @pytest.fixture
-def served(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Dependant | None]:
+def served(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Served:
     """The route table of an install, built web app included.
 
     `_serve_web_app` adds the service worker, the manifest, the assets and the
@@ -126,7 +154,7 @@ def served(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Dependa
 
 
 def test_every_route_asks_who_is_calling_unless_it_is_public_on_purpose(
-    served: dict[str, Dependant | None],
+    served: Served,
 ) -> None:
     unexpected = sorted(_unauthenticated(served) - PUBLIC_ROUTES.keys())
 
@@ -139,7 +167,7 @@ def test_every_route_asks_who_is_calling_unless_it_is_public_on_purpose(
 
 
 def test_every_route_on_the_public_list_is_still_served_and_still_public(
-    served: dict[str, Dependant | None],
+    served: Served,
 ) -> None:
     """A stale entry would quietly pre-approve whatever next takes that path."""
     stale = sorted(PUBLIC_ROUTES.keys() - _unauthenticated(served))
@@ -148,16 +176,21 @@ def test_every_route_on_the_public_list_is_still_served_and_still_public(
 
 
 def test_the_walk_reaches_routes_inside_included_routers_and_websockets(
-    served: dict[str, Dependant | None],
+    served: Served,
 ) -> None:
     """Guards the guard: a walk that finds nothing passes every check above.
 
     That is not hypothetical. It is what the first version of this walk did.
     """
-    assert _asks_who_is_calling(served["GET /api/servers"])
-    assert _asks_who_is_calling(served["POST /api/projects/{project_id}/sessions/keys"])
-    assert _asks_who_is_calling(served["WEBSOCKET /ws/projects/{project_id}/terminal"])
-    assert _asks_who_is_calling(served["WEBSOCKET /ws/projects/{project_id}/feed"])
+    deep = {
+        "GET /api/servers",
+        "POST /api/projects/{project_id}/sessions/keys",
+        "WEBSOCKET /ws/projects/{project_id}/terminal",
+        "WEBSOCKET /ws/projects/{project_id}/feed",
+    }
+
+    assert deep <= served.keys()
+    assert not deep & _unauthenticated(served)
 
 
 def test_a_new_open_route_is_reported_by_path_and_a_router_wide_check_counts() -> None:
@@ -192,3 +225,52 @@ def test_a_new_open_route_is_reported_by_path_and_a_router_wide_check_counts() -
     assert "GET /api/things/open" in open_routes
     assert "GET /api/things/closed" not in open_routes
     assert "POST /api/guarded/item" not in open_routes
+
+
+def test_a_route_that_answers_only_head_is_walked_like_any_other() -> None:
+    """HEAD is folded into GET only where there is a GET to fold it into.
+
+    The walk used to drop HEAD everywhere, so a route registered for HEAD
+    alone vanished from it while its handler still ran for anyone who asked.
+    """
+    app = FastAPI()
+
+    @app.api_route("/api/probe", methods=["HEAD"])
+    async def head_only() -> None:
+        return None
+
+    @app.get("/api/page")
+    async def page() -> None:
+        return None
+
+    served = _served_routes(app)
+
+    assert "HEAD /api/probe" in _unauthenticated(served)
+    assert "HEAD /api/page" not in served
+
+
+def test_an_open_route_cannot_hide_behind_a_checked_one_on_the_same_path() -> None:
+    """Starlette serves the first registration, so the open one answers here.
+
+    The walk used to keep only the last registration for a name, which was the
+    checked one, and reported the path as safe while anyone could call it.
+    """
+    first = APIRouter(prefix="/api/twice")
+
+    @first.get("/thing")
+    async def forgot_the_principal() -> dict[str, int]:
+        return {"secret": 1}
+
+    second = APIRouter(prefix="/api/twice")
+
+    @second.get("/thing")
+    async def asked(principal: Principal = Depends(current_principal)) -> dict[str, int]:
+        del principal
+        return {"secret": 2}
+
+    app = FastAPI()
+    app.include_router(first)
+    app.include_router(second)
+
+    assert TestClient(app).get("/api/twice/thing").json() == {"secret": 1}
+    assert "GET /api/twice/thing" in _unauthenticated(_served_routes(app))

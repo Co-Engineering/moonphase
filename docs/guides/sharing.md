@@ -67,6 +67,13 @@ anything you give one session, every session in that project can read.
 People with **Can view** only watch. Moonphase gives them no way to type into the
 container, so this does not apply to them.
 
+Separate projects on the same server still share a network. Moonphase starts every
+project's container on Docker's default network, where containers on one machine can
+reach each other, so a dev server, a database or an agent's own server that listens on
+all addresses in your project can be reached from every other project on that server.
+People who must not reach each other's services need different servers, and neither
+should have a shell on the other's: whoever does can look inside every container on it.
+
 ## A project on a lent server is theirs
 
 If you lend someone a server and they create a project on it, that project is **theirs** —

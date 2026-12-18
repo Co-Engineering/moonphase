@@ -11,8 +11,11 @@ privileged role but every request-scoped query runs through
 `db.user_session()`, which does `SET LOCAL ROLE authenticated` plus
 `SET LOCAL request.jwt.claims`. RLS policies then apply. A route handler that
 forgets to filter returns an empty set rather than another tenant's servers.
-`db.service_session()` opts out explicitly and is used in exactly two places:
-reading the `private` schema, and background work with no caller.
+`db.service_session()` opts out explicitly. It reads the `private` schema, does
+background work with no caller, and does the privileged reads and writes a
+handler needs after it has checked the caller's access itself, such as setting
+which account a project or session runs on. RLS protects none of those, so each
+one is only as safe as the check in front of it.
 
 **Secrets never reach a client.** SSH keys and harness credentials live in the
 `private` schema, which is not exposed to PostgREST and has RLS enabled with no
@@ -69,12 +72,21 @@ whatever another session is listening on. Moonphase refusing to let you type
 into someone else's session is a rule in the API, not a property of the
 container.
 
-The boundary between people is therefore the project, and people who must not
-share credentials belong in separate ones. A user or a container per person
-would move that boundary down to the session; that is a product decision that
-has not been made. Until it is, nothing that happens inside a project container
-(a file an agent writes, a local socket, a line in a log) can be taken as proof
-of which person did it, and no feature should treat it as one.
+People who must not share credentials therefore belong in separate projects,
+each a container with its own files, processes and tmux server. That does not
+separate their network. Every project's container is started on Docker's default
+bridge, where containers on one server can reach each other, so anything a
+project serves on all addresses can be reached from every other project on that
+server. People who must not reach each other's services need different servers,
+and a server's owner can look inside every container on it from a shell,
+whatever level Moonphase gives them. A Docker network per project would close
+the gap between projects; it has not been built.
+
+A user or a container per person would move the credential boundary down to the
+session; that is a product decision that has not been made. Until it is, nothing
+that happens inside a project container (a file an agent writes, a local socket,
+a line in a log) can be taken as proof of which person did it, and no feature
+should treat it as one.
 
 ## Sharing
 

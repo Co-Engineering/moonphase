@@ -12,7 +12,7 @@ actually need it.
 The obvious fix — start the container with `--privileged`, or mount the
 host's `docker.sock` in — works, and is also close to handing the container
 root on the server itself. A `docker-compose` stack an agent is testing
-should not come with a side effect of "and now it can reach every other
+should not come with a side effect of "and now it can take over every other
 project on this machine."
 
 Moonphase uses [Sysbox](https://github.com/nestybox/sysbox) instead: a

@@ -149,9 +149,13 @@ for someone to decide the project should carry one.
 - **Sessions in one project share a user.** Every session runs as `dev` with
   passwordless `sudo`, on one tmux server and one network, so anyone who can
   use a project, and any agent in it, can read the other sessions' credentials
-  and type into them. Separate projects are the boundary between people today.
-  A user or a container per person is a product decision still to be made. See
+  and type into them. Separate projects keep credentials apart today. A user
+  or a container per person is a product decision still to be made. See
   [sharing](guides/sharing.md#what-a-shared-project-does-not-separate).
+- **Projects on one server share a network.** Every project's container is on
+  Docker's default bridge, so a service one project listens on with all
+  addresses can be reached from the others on that server. A Docker network
+  per project would separate them.
 - **Container images are large** (~1.5 GB). A slimmer base and a shared layer
   cache per server would help.
 - **No resource limits by default.** `cpus` and `memory` are plumbed through

@@ -38,9 +38,21 @@ ticket instead of the token ([below](#sessions)). The test suite walks every rou
 and fails on any that is not on that list and asks for neither, so a new route
 cannot become public by accident.
 
+!!! warning "`GET /api/setup/methods` says more than the sign-in screen needs"
+    Besides which sign-in methods work, it returns the non-secret half of their
+    configuration to anyone: the SMTP host, user and sender, the Google and
+    Microsoft client IDs and tenant, and any setup problems. Passwords and client
+    secrets are never returned. The extra is there because the admin settings screen
+    reads the same answer, and it stays until that screen, including the copy inside
+    older desktop apps, reads from a route only administrators can call. If
+    your SMTP user is an access key ID, as it is with Amazon SES, assume anyone can
+    read it.
+
 The token's claims are pushed into Postgres for the duration of the request, and
 row-level security decides what you can see. A route that forgets to filter returns an
 empty set rather than someone else's data — see [the security model](../concepts/security.md).
+A route that changes something outside the database, such as a preview tunnel, has no
+row for those rules to protect, so it checks your access to the project itself.
 
 ## Discovery
 
@@ -224,7 +236,7 @@ organization, since every account owns one. See
 | `GET`, `PUT` | `/api/instance/settings` | The domain, and whether signup is open |
 | `GET` | `/api/setup` | Whether setup is needed — unauthenticated |
 | `POST` | `/api/setup` | Complete setup. The first caller claims the instance |
-| `GET`, `PUT` | `/api/setup/methods` | Which ways of signing in are offered |
+| `GET`, `PUT` | `/api/setup/methods` | Which ways of signing in are offered. `GET` is unauthenticated ([what it returns](#authentication)) |
 
 Two of those are asked by the proxy rather than by a client, and answer with a
 status rather than a body: `/api/setup/signup-allowed` gates registration per

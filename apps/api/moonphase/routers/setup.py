@@ -12,7 +12,8 @@ choice anyone makes.
 Three of these routes are deliberately unauthenticated, and each is careful
 about what it admits to. Before setup there is no account to authenticate with,
 which is the whole problem; afterwards they say only whether a thing is allowed,
-never what is configured.
+never what is configured. `GET /methods` is open too and is not that careful;
+its docstring says what it gives away and why that has not changed yet.
 """
 
 from __future__ import annotations
@@ -324,11 +325,18 @@ def _write_config(rendered: str) -> None:
 
 @router.get("/methods", response_model=AuthMethodsOut)
 async def read_methods() -> AuthMethodsOut:
-    """Which ways in exist.
+    """Which ways in exist, and how they are configured.
 
-    Unauthenticated, and deliberately thin: a sign-in screen has to know which
-    buttons to draw before anyone has signed in. It lists what is enabled and
-    working, and nothing about how any of it is configured.
+    Unauthenticated, because a sign-in screen has to know which buttons to draw
+    before anyone has signed in, and `enabled` is all it reads. The admin
+    settings screen reads this same answer to fill its form, so the rest of it
+    goes to anyone who asks too: the SMTP host, user and sender, the OAuth
+    client IDs and tenant, and the setup problems. Secrets never do.
+
+    That part belongs behind a route for instance admins. It cannot simply be
+    dropped from here: the desktop app carries its own copy of the web app, and
+    an older build's admin screen would draw those fields empty and save them
+    that way. The admin screen has to move to the new route first.
     """
     async with service_session() as conn:
         row = await queries.get_auth_methods_privileged(conn)

@@ -105,8 +105,9 @@ Linux user, `dev`, with passwordless `sudo`, on one tmux server and one network.
 A `HOME` of its own keeps one session's credentials from overwriting another's,
 but anyone who can type into any session in the project, and any agent running
 there, can read the other sessions' credentials and `tmux send-keys` into them.
-The refusal above is enforced by Moonphase's API, not by the container. The
-boundary between people is the project — see
+The refusal above is enforced by Moonphase's API, not by the container. Separate
+projects keep people's credentials apart, though projects on one server still
+share a network — see
 [what a shared project does not separate](../guides/sharing.md#what-a-shared-project-does-not-separate).
 
 Each session also gets a **git worktree** at `<home>/work`, on a branch named

@@ -42,15 +42,23 @@ plainly and ask before breaking it.
    the agent in it, can read every other session's credentials and `tmux send-keys`
    into it. So nothing inside a container (a file an agent writes, a local socket, a
    line in the transcript the Feed reads) is proof of who did something, and no feature
-   may present it as an authorization boundary. Anything that stores a secret for a session must say
-   that the other sessions in the project can read it. The boundary between people is
-   the project; see [the security model](docs/concepts/security.md#boundaries).
+   may present it as an authorization boundary. Anything that stores a secret for a
+   session must say that the other sessions in the project can read it. Separate
+   projects keep people's credentials apart, but every project on a server sits on
+   Docker's default bridge and can reach the others' services; see
+   [the security model](docs/concepts/security.md#boundaries).
 3. **Going around row-level security.** Tenancy is enforced by Postgres, not by route
-   handlers. Request work runs in `db.user_session()`; `db.service_session()` is for
-   the `private` schema and background work with no caller, and nothing else. Every
-   route depends on `current_principal` (or `websocket_principal` for a WebSocket);
-   `apps/api/tests/test_route_auth.py` fails on one that does not, and adding a route
-   to its public list needs a reason a reviewer would accept.
+   handlers. Request work runs in `db.user_session()` by default. `db.service_session()`
+   sees every tenant, so a handler uses it only for the `private` schema, or for a
+   privileged read or write after it has checked access itself
+   (`runtime.load_project_context` at the level it needs, or a check such as
+   `is_mine`), with a comment saying why. Background work with no caller uses it too.
+   Every route depends on `current_principal` (or `websocket_principal` for a
+   WebSocket); `apps/api/tests/test_route_auth.py` fails on one that does not, and
+   adding a route to its public list needs a reason a reviewer would accept. That test
+   proves only that a route asks who is calling, not that it checks what they may do.
+   A handler that acts outside Postgres (a tunnel, a container, a file) gets nothing
+   from RLS and needs its own access check.
 4. **Destroying work nobody asked to remove.** Migrations are additive and
    forward-only. A session's branch may hold the only copy of something, and a
    worktree may hold uncommitted work, so anything that deletes either needs the user
