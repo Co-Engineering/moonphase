@@ -59,6 +59,28 @@ to phone width, and your desktop would find its session had shrunk.
 The feed writes back into the same session, so you lose nothing but the ability to do
 something unusual.
 
+While the agent works, the message box says *Claude is working…*. When its screen has
+stayed still for about 45 seconds with no question on it, the session counts as finished
+and the box goes back to *Send a message*. That is the same rule that turns the
+sidebar's dot grey and sends the "finished" notification.
+
+### Staying live
+
+The dot beside **Send** is lit while the feed is streaming. When the connection drops,
+because the phone slept or moved from Wi-Fi to mobile data, the feed reconnects on its
+own. It does so at once when you come back to the app or the network returns, and it
+checks every ten seconds that the connection is still answering, so one that died
+silently while the phone was locked is replaced rather than trusted. If the connection
+stays down for more than a moment, the feed checks for updates every few seconds and
+says *Live updates unavailable*. It goes live again as soon as the connection is back.
+
+### Drafts
+
+A message you have started but not sent stays in the box. Each session keeps its own, on
+that device, so switching sessions, flipping to the Terminal or the phone closing the app
+in the background does not lose it. Sending it clears it. Tapping an answer to a question
+does not.
+
 ## Send a photo
 
 The **+** button next to the message box opens your photo library or camera. Pick or take
