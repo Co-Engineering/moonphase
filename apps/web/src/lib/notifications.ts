@@ -1,4 +1,5 @@
 import { api } from './api'
+import { isDesktop } from './desktop'
 
 /**
  * Web push enrolment.
@@ -39,6 +40,18 @@ export function isApplePhone(): boolean {
  * would conclude Moonphase does not work on their phone and stop.
  */
 export function pushSupport(): PushSupport {
+  // First, because every check below passes in Electron and the failure only
+  // comes later, from a service worker that cannot register on a page loaded
+  // from disk and a push service Electron does not ship.
+  if (isDesktop()) {
+    return {
+      supported: false,
+      reason: 'The desktop app cannot receive push.',
+      fix:
+        'It shows its own notifications while it is running (below). To hear ' +
+        'about a session with the app closed, enable push on your phone.',
+    }
+  }
   if (!window.isSecureContext) {
     // Almost always a phone pointed at a plain-http address on a home network.
     return {

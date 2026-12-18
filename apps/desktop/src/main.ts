@@ -376,6 +376,29 @@ async function openSessionWindow(
 }
 
 /**
+ * How many of your sessions are waiting on you, as the page last said, shown
+ * on the dock icon (macOS) or a launcher that takes a count (Linux) while no
+ * window of this app has focus.
+ *
+ * Focus clears it: with the app in front of you the sidebar says the same
+ * thing, and a badge that sits there while you read the answer is one people
+ * learn to ignore. It comes back when the app goes behind something else and a
+ * session is still waiting, because that is still worth knowing at a glance.
+ * Windows has no count on a taskbar icon, only an overlay picture, and goes
+ * without; the window title carries the count there.
+ */
+let waitingCount = 0
+
+function showBadge(): void {
+  const count = BrowserWindow.getFocusedWindow() ? 0 : waitingCount
+  try {
+    app.setBadgeCount(count)
+  } catch {
+    // A dock without the API. The title still says it.
+  }
+}
+
+/**
  * Checks GitHub for a newer release and reports the result in a dialog.
  *
  * No silent auto-download: the app isn't code-signed, and Squirrel.Mac won't
@@ -463,6 +486,15 @@ function buildMenu(): Menu {
   return Menu.buildFromTemplate(template)
 }
 
+// Windows shows a toast only from an app it can match to a Start menu
+// shortcut, and it matches by this ID; the installer's shortcut is made with
+// the appId in package.json. Without the two agreeing, the page's
+// notifications vanish without an error. Unpackaged there is no such
+// shortcut, so a development run keeps Electron's own default.
+if (process.platform === 'win32' && app.isPackaged) {
+  app.setAppUserModelId('dk.coec.moonphase')
+}
+
 void app.whenReady().then(() => {
   Menu.setApplicationMenu(buildMenu())
   ipcMain.handle('preview:open', (_event, request) => openPreview(request))
@@ -472,6 +504,25 @@ void app.whenReady().then(() => {
   ipcMain.on('host:set-current', (_event, host) => {
     if (typeof host === 'string' && validApiUrl(host)) configuredApiHost = host
   })
+  ipcMain.on('badge:set', (_event, count) => {
+    // Anything but a whole number from zero up is a bug in the page, not a count.
+    if (typeof count !== 'number' || !Number.isInteger(count) || count < 0) return
+    waitingCount = Math.min(count, 9999)
+    showBadge()
+  })
+  // Only ever the window that asked, so a page can raise itself and nothing else.
+  ipcMain.on('window:reveal', (event) => {
+    const target = BrowserWindow.fromWebContents(event.sender)
+    if (!target || target.isDestroyed()) return
+    if (target.isMinimized()) target.restore()
+    target.show()
+    target.focus()
+  })
+  ipcMain.handle('app:focused', () => BrowserWindow.getFocusedWindow() !== null)
+  // Blur as well as focus: moving between two of this app's windows blurs one
+  // and focuses the other, and the second event is the one that settles it.
+  app.on('browser-window-focus', showBadge)
+  app.on('browser-window-blur', showBadge)
   createWindow()
 
   app.on('activate', () => {
@@ -487,4 +538,8 @@ app.on('window-all-closed', () => {
 // rather than above: a listening port must not outlive the app on any platform.
 app.on('will-quit', () => {
   closeAllRelays()
+  // A Linux launcher keeps a count after the app that set it has gone, and a
+  // count nobody is left to update is wrong from then on.
+  waitingCount = 0
+  showBadge()
 })

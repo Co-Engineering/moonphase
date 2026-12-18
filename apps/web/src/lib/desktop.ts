@@ -44,6 +44,12 @@ interface DesktopBridge {
     request: SessionWindowRequest,
   ) => Promise<{ ok: boolean; error?: string }>
   setApiHost: (host: string) => void
+  // Optional because a session window loads the server's copy of this page
+  // under whatever preload the installed app shipped with, and an app older
+  // than the page has none of these.
+  setBadgeCount?: (count: number) => void
+  revealWindow?: () => void
+  anyWindowFocused?: () => Promise<boolean>
 }
 
 declare global {
@@ -74,6 +80,43 @@ export const isMacDesktop = (): boolean => window.moonphase?.platform === 'darwi
  */
 export function announceApiHost(host: string): void {
   window.moonphase?.setApiHost(host)
+}
+
+/**
+ * The count on the app's icon (the Dock on macOS, a launcher that shows
+ * counts on Linux): how many of your sessions are waiting on you. The shell shows it only while none of its windows has
+ * focus — with the app in front of you the sidebar already says it — so this
+ * is sent whenever the number changes, focused or not, and the shell decides.
+ */
+export function setDockBadge(count: number): void {
+  window.moonphase?.setBadgeCount?.(count)
+}
+
+/**
+ * Bring this window to the front. A notification click has to land somewhere
+ * visible, and `window.focus()` alone does not restore a minimised Electron
+ * window or raise it over others on every platform.
+ */
+export function revealDesktopWindow(): void {
+  window.moonphase?.revealWindow?.()
+}
+
+/**
+ * Whether Moonphase is the thing in front of you. In the desktop app that is
+ * any of its windows, not just this one: someone working in a session's own
+ * window has the main one in the background, and a notification about the
+ * session they are looking at would be noise.
+ */
+export async function appHasFocus(): Promise<boolean> {
+  const ask = window.moonphase?.anyWindowFocused
+  if (ask) {
+    try {
+      return await ask()
+    } catch {
+      // An answer the shell could not give; this window's own is the next best.
+    }
+  }
+  return document.hasFocus()
 }
 
 /**

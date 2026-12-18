@@ -37,6 +37,12 @@ workers and Web Push only work over HTTPS, and `localhost` is the only exemption
 restarted afterwards. On iOS the app must be **added to the home screen** — Safari will
 not deliver push to a normal tab.
 
+**The desktop app never shows a notification.** It only does while it is running and none
+of its windows has focus; with Moonphase in front, the sidebar and the sound alert are the
+signal. Check **Settings → Notifications → While the app is open** is ticked, then
+the system's own switch: **System Settings → Notifications → Moonphase** on macOS, and
+Do Not Disturb or Focus on Windows and macOS, which hide notifications from every app.
+
 **A session shows as `working` long after it stopped.** The monitor decides activity by
 watching whether the pane changes. Check `MOONPHASE_MONITOR_INTERVAL` is not `0`, and
 that the backend can still reach the server — an unreachable machine keeps its last known
