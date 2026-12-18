@@ -422,6 +422,15 @@ class FeedOut(BaseModel):
     can_interrupt: bool = False
 
 
+class InterruptOut(BaseModel):
+    """What came of a Stop that was sent."""
+
+    # Whether the terminal went still after the Escape, which is the feed's
+    # sign that the agent stopped. The activity says so only once the pane
+    # has been still for a while, too late to tell the button to go.
+    stopped: bool
+
+
 class AnswerIn(BaseModel):
     """A tapped option, or typed text, for a waiting prompt.
 

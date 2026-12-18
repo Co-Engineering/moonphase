@@ -25,7 +25,7 @@ from .. import transcript as transcript_reader
 from ..auth import Principal, current_principal
 from ..db import user_session
 from ..runtime import CAN_OBSERVE, Forbidden, NotFound
-from ..schemas import AnswerIn, FeedOut, PromptOut, TranscriptEventOut, UploadOut
+from ..schemas import AnswerIn, FeedOut, InterruptOut, PromptOut, TranscriptEventOut, UploadOut
 from ..ssh import SSHError
 
 log = logging.getLogger(__name__)
@@ -175,26 +175,33 @@ async def answer(
 # ask for one. A second Escape close behind the first is a different key: on
 # an idle Claude Code a double Escape opens its rewind menu.
 INTERRUPT_INTERVAL_SECONDS = 3.0
-# When each session was last sent a Stop, or began being sent one, by
-# `time.monotonic()`. In memory, because the API is one process (see
-# ratelimit.py); one small entry per session ever stopped.
+# When each session was last sent a Stop, by `time.monotonic()`. In memory,
+# because the API is one process (see ratelimit.py); one small entry per
+# session ever stopped.
 _interrupted_at: dict[tuple[UUID, str], float] = {}
+# Sessions a Stop is on its way to right now. Held from the first look at the
+# pane until the key has gone, which over a slow or reconnecting SSH link can
+# take longer than the interval itself: the interval is counted from the key,
+# so without this a second Stop arriving meanwhile would find no recent one
+# to wait for, and the two Escapes could land back to back.
+_interrupting: set[tuple[UUID, str]] = set()
 
 
-@router.post("/{project_id}/feed/interrupt", status_code=status.HTTP_204_NO_CONTENT)
+@router.post("/{project_id}/feed/interrupt", response_model=InterruptOut)
 async def interrupt(
     project_id: UUID,
     session: str | None = None,
     principal: Principal = Depends(current_principal),
-) -> None:
+) -> InterruptOut:
     """Stop the agent mid-turn, as Esc in the terminal would.
 
     Only the session's owner may: the agent runs on their account, and
     stopping it is as much input as typing into it. Refused with 409 while a
     question is showing (Esc there is an answer: "No"), while the agent is not
     working, and for a harness whose interrupt key Moonphase does not know;
-    with 429 within a few seconds of the last Stop sent to this session. See
-    `activity.send_interrupt` for how "working" is judged.
+    with 429 while another Stop to this session is on its way, and within a
+    few seconds of the last one sent. See `activity.send_interrupt` for how
+    "working" is judged, and for what `stopped` in the answer means.
     """
     session_name = sessions.sanitise_name(session or sessions.DEFAULT_SESSION)
 
@@ -220,34 +227,43 @@ async def interrupt(
         )
 
     key = (project_id, session_name)
-    started = time.monotonic()
     last = _interrupted_at.get(key)
-    if last is not None and started - last < INTERRUPT_INTERVAL_SECONDS:
-        wait = INTERRUPT_INTERVAL_SECONDS - (started - last)
+    wait = 0.0
+    if key in _interrupting:
+        wait = INTERRUPT_INTERVAL_SECONDS
+    elif last is not None:
+        wait = INTERRUPT_INTERVAL_SECONDS - (time.monotonic() - last)
+    if wait > 0:
         raise HTTPException(
             status_code=429,
             detail=f"{harness.display_name} was sent a Stop a moment ago. "
             "Give it a few seconds to take effect.",
-            headers={"Retry-After": str(max(1, int(wait) + 1))},
+            headers={"Retry-After": str(int(wait) + 1)},
         )
     # Claimed before anything is awaited, so two taps arriving together
-    # cannot both pass the checks below and land as a double Escape.
-    _interrupted_at[key] = started
-
+    # cannot both pass the checks above and land as a double Escape.
+    _interrupting.add(key)
+    # Until it is known that nothing was pressed, an Escape may have gone.
+    pressed = True
     try:
         conn_ssh = await ssh.pool.get(ctx.target)
-        await activity.send_interrupt(conn_ssh, ctx.container, harness, session=session_name)
+        stopped = await activity.send_interrupt(
+            conn_ssh, ctx.container, harness, session=session_name
+        )
     except activity.CannotInterrupt as exc:
         # Nothing was pressed, so nothing should hold the next Stop up.
-        if _interrupted_at.get(key) == started:
-            del _interrupted_at[key]
+        pressed = False
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except SSHError as exc:
-        # Whether the key got there is unknown, so the claim stands.
-        _interrupted_at[key] = time.monotonic()
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    # Counted from when the key went, not from when it was asked for.
-    _interrupted_at[key] = time.monotonic()
+    finally:
+        _interrupting.discard(key)
+        if pressed:
+            # Counted from the end, after the key went, not from when it was
+            # asked for; and from now when an error left it unknown whether
+            # it went at all.
+            _interrupted_at[key] = time.monotonic()
+    return InterruptOut(stopped=stopped)
 
 
 @router.post("/{project_id}/feed/upload", response_model=UploadOut)

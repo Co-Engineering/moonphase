@@ -28,6 +28,7 @@ import asyncssh
 
 from . import docker_remote, sessions
 from .harness import Harness, HarnessKind
+from .ssh import SSHError
 
 log = logging.getLogger(__name__)
 
@@ -642,13 +643,24 @@ class QuestionChanged(NeedsTerminal):
 
 
 # How long a pane gets to show that its agent is working before a Stop is
-# refused: it is read this many more times, this far apart (1.2 s in all). Claude Code's and
-# agy's spinners redraw several times a second for as long as a turn runs, so
-# a pane that stays the same that long belongs to an agent that has already
-# stopped. The monitor's record cannot say this: it is up to a sweep old, and
-# it goes on calling a still pane "working" for IDLE_AFTER_SECONDS.
-INTERRUPT_LOOKS = 4
+# refused: it is read this many more times, this far apart (1.5 s in all).
+# Claude Code's and agy's spinners redraw several times a second for as long
+# as a turn runs, so the pane of an agent at work differs from one read to the
+# next; the spare read is for one that happens to land on the same frame. The
+# monitor's record cannot say this: it is up to a sweep old, and it goes on
+# calling a still pane "working" for IDLE_AFTER_SECONDS.
+INTERRUPT_LOOKS = 5
 INTERRUPT_LOOK_SECONDS = 0.3
+# How many changes in a row, one per read, count as an agent at work. One is
+# not enough: the turn ending is a change too (the spinner gives way to the
+# final reply), and an Escape sent on it would reach an agent that had just
+# stopped, where a second Escape opens Claude Code's rewind menu.
+INTERRUPT_MOVES = 2
+# After the Escape, how many more reads the pane gets to go still in (1.5 s
+# at most). That is how the feed learns the Stop landed: the activity cannot
+# say so in time, as it goes on calling a still pane "working" for
+# IDLE_AFTER_SECONDS.
+INTERRUPT_SETTLE_LOOKS = 5
 
 
 class CannotInterrupt(Exception):
@@ -678,17 +690,24 @@ async def send_interrupt(
     harness: Harness,
     *,
     session: str = sessions.DEFAULT_SESSION,
-) -> None:
+) -> bool:
     """Stop the agent's turn, as Esc in the terminal would — only while it is
-    working and asking nothing.
+    working and asking nothing. Returns whether the pane went still after.
 
     Esc is not a neutral key. At a permission prompt it means "No" (Claude
     Code's dialog says "Esc to cancel"), and on an idle Claude Code a second
     one opens the rewind menu. So the pane is read first and the Stop refused
-    if a question is on it; then it is watched until it changes, since a
-    working agent's spinner redraws within a fraction of a second; and only
-    then is the key pressed. A question that appears while watching refuses
-    it too. Raises a `CannotInterrupt` for every Stop it does not send.
+    if a question is on it; then it is watched until it has changed on
+    `INTERRUPT_MOVES` reads in a row, since a working agent's spinner redraws
+    within a fraction of a second while a finished one changes once and holds
+    still; and only then is the key pressed. A question that appears while
+    watching refuses it too. Raises a `CannotInterrupt` for every Stop it does
+    not send.
+
+    Once the key has gone, the pane is watched again, this time for it to stop
+    changing: an agent that was stopped draws its idle screen and holds it.
+    False means that was not seen, either because the agent is still at work
+    or because the pane could not be read; the key has been sent either way.
 
     Spacing Stops out, so that two never arrive as a double Escape, is the
     caller's to do: it is about every request for this session, not this one.
@@ -700,11 +719,12 @@ async def send_interrupt(
             "Use the terminal."
         )
     signals = harness.activity_signals()
-    first = await sessions.capture_pane(conn, container, session=session, lines=80)
-    _refuse_while_asking(first, harness, signals)
+    previous = await sessions.capture_pane(conn, container, session=session, lines=80)
+    _refuse_while_asking(previous, harness, signals)
     working = False
-    if first.strip():
-        working = _match(first, signals.busy_patterns) is not None
+    if previous.strip():
+        working = _match(previous, signals.busy_patterns) is not None
+        moves = 0
         for _ in range(INTERRUPT_LOOKS):
             if working:
                 break
@@ -714,8 +734,12 @@ async def send_interrupt(
                 # A read that failed is not a change; it says nothing either way.
                 continue
             _refuse_while_asking(pane, harness, signals)
+            # Counted between each read and the one before it, not against the
+            # first: what matters is that the pane is still moving now.
+            moves = moves + 1 if _digest(pane) != _digest(previous) else 0
+            previous = pane
             working = (
-                _digest(pane) != _digest(first)
+                moves >= INTERRUPT_MOVES
                 or _match(pane, signals.busy_patterns) is not None
             )
     if not working:
@@ -723,6 +747,37 @@ async def send_interrupt(
             f"{harness.display_name} is not working on anything, so there is nothing to stop."
         )
     await sessions.send_key_names(conn, container, list(keys), session=session)
+    return await _went_still(conn, container, signals, session=session)
+
+
+async def _went_still(
+    conn: asyncssh.SSHClientConnection,
+    container: str,
+    signals: ActivitySignals,
+    *,
+    session: str,
+) -> bool:
+    """Whether the pane stops changing within `INTERRUPT_SETTLE_LOOKS` reads.
+
+    Two reads in a row the same are what a stopped agent looks like, by the
+    same reasoning that took a pane changing read after read for one at work.
+    A pane that shows a busy marker is not stopped, however still it is.
+    """
+    last: str | None = None
+    for _ in range(INTERRUPT_SETTLE_LOOKS):
+        await asyncio.sleep(INTERRUPT_LOOK_SECONDS)
+        try:
+            pane = await sessions.capture_pane(conn, container, session=session, lines=80)
+        except SSHError:
+            # The key went; whether it landed is the one thing left unknown.
+            return False
+        if not pane.strip():
+            continue
+        digest = _digest(pane)
+        if digest == last and _match(pane, signals.busy_patterns) is None:
+            return True
+        last = digest
+    return False
 
 
 def agent_name(harness: Harness | None) -> str:

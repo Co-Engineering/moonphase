@@ -584,6 +584,14 @@ export interface FeedUpload {
   path: string
 }
 
+export interface FeedInterrupt {
+  /**
+   * Whether the terminal went still after the Escape: the sign the agent
+   * stopped, long before its activity stops saying "working".
+   */
+  stopped: boolean
+}
+
 export interface SessionUpload {
   /** Name the file landed under in the session's working directory — typed
    *  by hand, this is what you'd `cat`. Renamed from what was sent if that
@@ -961,11 +969,11 @@ export const api = {
     ),
   /**
    * Stops the agent mid-turn, as Esc in the terminal would. Refused (409)
-   * while a question is showing or the agent is not working, and (429) within
-   * a few seconds of the last Stop.
+   * while a question is showing or the agent is not working, and (429) while
+   * another Stop is on its way or within a few seconds of the last.
    */
   interruptFeed: (projectId: string, session?: string) =>
-    request<void>(
+    request<FeedInterrupt>(
       `/api/projects/${projectId}/feed/interrupt${session ? `?session=${encodeURIComponent(session)}` : ''}`,
       { method: 'POST' },
     ),

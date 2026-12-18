@@ -21,6 +21,13 @@ class StubSocket {
   close() {}
 }
 
+/** Somewhere sockets cannot be opened at all, so the feed polls instead. */
+class NoSockets {
+  constructor() {
+    throw new Error('WebSocket is not available here')
+  }
+}
+
 afterEach(() => {
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
@@ -28,22 +35,52 @@ afterEach(() => {
   sockets.length = 0
 })
 
+interface StopAnswer {
+  status: number
+  /** For a Stop that went: whether the server saw the terminal go still. */
+  stopped?: boolean
+  /** For a refused one: why. */
+  detail?: string
+  /** Held back until this settles, as a Stop the server is still watching. */
+  after?: Promise<void>
+}
+
 /**
- * Every request the feed makes, answered: the socket's ticket, and the Stop
- * with whatever status the test gives it. Returns the Stops it was sent.
+ * Every request the feed makes, answered: the socket's ticket, a polled page
+ * with whatever `activity()` says, and the Stop as the test says. Returns the
+ * Stops it was sent.
  */
-function server(stopStatus = 204, detail = '') {
+function server(
+  answer: StopAnswer = { status: 200, stopped: true },
+  activity: () => string = () => 'working',
+) {
   const stops: string[] = []
   vi.stubGlobal(
     'fetch',
     vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input)
-      if (url.includes('/feed/interrupt')) {
-        const { pathname, search } = new URL(url)
+      const { pathname, search } = new URL(url)
+      if (pathname.endsWith('/feed/interrupt')) {
         stops.push(pathname + search)
-        return stopStatus === 204
-          ? new Response(null, { status: 204 })
-          : new Response(JSON.stringify({ detail }), { status: stopStatus })
+        await answer.after
+        return answer.status === 200
+          ? new Response(JSON.stringify({ stopped: answer.stopped ?? true }), { status: 200 })
+          : new Response(JSON.stringify({ detail: answer.detail ?? '' }), {
+              status: answer.status,
+            })
+      }
+      if (pathname.endsWith('/feed')) {
+        return new Response(
+          JSON.stringify({
+            events: [],
+            cursor: '',
+            available: true,
+            activity: activity(),
+            prompt: null,
+            can_interrupt: true,
+          }),
+          { status: 200 },
+        )
       }
       return new Response(JSON.stringify({ ticket: 't' }), { status: 200 })
     }),
@@ -63,11 +100,29 @@ function push(socket: StubSocket, message: object) {
   })
 }
 
-/** A session whose harness can be stopped, with its agent at work. */
-async function working(canInterrupt = true): Promise<StubSocket> {
+/**
+ * What the socket sends when it reads the terminal and finds it changed —
+ * and, first thing on a connection, the terminal as it found it. The
+ * activity is "working" for anything without a question on it: what the
+ * server says today for a pane it has only just looked at.
+ */
+function pane(socket: StubSocket, activity = 'working') {
+  push(socket, { type: 'prompt', prompt: null, activity })
+}
+
+/** A live feed on a session whose harness can be stopped. */
+async function opened(canInterrupt = true): Promise<StubSocket> {
   const socket = await nextSocket()
+  act(() => socket.onopen?.())
   push(socket, { type: 'page', events: [], available: true, can_interrupt: canInterrupt })
-  push(socket, { type: 'prompt', prompt: null, activity: 'working' })
+  pane(socket)
+  return socket
+}
+
+/** ...with its agent at work: the terminal changing read after read. */
+async function working(canInterrupt = true): Promise<StubSocket> {
+  const socket = await opened(canInterrupt)
+  pane(socket)
   return socket
 }
 
@@ -105,6 +160,32 @@ describe('the Stop button', () => {
     expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
   })
 
+  it('is not offered on a session whose terminal is not changing, whatever the activity says', async () => {
+    // The live feed calls a terminal "working" until it has been still for a
+    // while, so an agent that finished a minute ago reads as working when the
+    // feed opens. Its terminal sits still, though, and Stop would be refused.
+    server()
+    render(<Feed projectId="p1" session="s1" running />)
+    await opened()
+
+    await screen.findByPlaceholderText('Claude is working…')
+    expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
+  })
+
+  it('goes a few seconds after the terminal stops changing', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    server()
+    render(<Feed projectId="p1" session="s1" running />)
+    await working()
+    await screen.findByRole('button', { name: 'Stop' })
+
+    act(() => {
+      vi.advanceTimersByTime(5_000)
+    })
+
+    expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
+  })
+
   it('goes while a question is showing, where Esc would answer it', async () => {
     server()
     render(<Feed projectId="p1" session="s1" running />)
@@ -121,25 +202,66 @@ describe('the Stop button', () => {
     expect(screen.queryByRole('button', { name: 'Stop' })).not.toBeInTheDocument()
   })
 
-  it('says it is stopping until the activity changes, then goes', async () => {
-    const stops = server()
+  it('says it is stopping, then goes once the server has seen the agent stop', async () => {
+    let seen = () => {}
+    const after = new Promise<void>((resolve) => (seen = resolve))
+    const stops = server({ status: 200, stopped: true, after })
     render(<Feed projectId="p1" session="s1" running />)
-    const socket = await working()
+    await working()
 
     fireEvent.click(await screen.findByRole('button', { name: 'Stop' }))
 
     expect(await screen.findByRole('button', { name: 'Stopping…' })).toBeDisabled()
     expect(stops).toEqual(['/api/projects/p1/feed/interrupt?session=s1'])
 
-    push(socket, { type: 'prompt', prompt: null, activity: 'idle' })
+    seen()
 
     await waitFor(() =>
       expect(screen.queryByRole('button', { name: /Stop/ })).not.toBeInTheDocument(),
     )
   })
 
+  it('stays gone after a Stop that landed, while the activity still says working', async () => {
+    // The activity calls a still terminal "working" for 45 s, so it cannot
+    // be what says the work is over. The stopped agent redraws its screen
+    // once, too, and that is not it starting again.
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    server({ status: 200, stopped: true })
+    render(<Feed projectId="p1" session="s1" running />)
+    const socket = await working()
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Stop' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /Stop/ })).not.toBeInTheDocument(),
+    )
+    pane(socket)
+    act(() => {
+      vi.advanceTimersByTime(30_000)
+    })
+
+    expect(screen.queryByRole('button', { name: /Stop/ })).not.toBeInTheDocument()
+  })
+
+  it('comes back when the agent starts working again', async () => {
+    server({ status: 200, stopped: true })
+    render(<Feed projectId="p1" session="s1" running />)
+    const socket = await working()
+    fireEvent.click(await screen.findByRole('button', { name: 'Stop' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /Stop/ })).not.toBeInTheDocument(),
+    )
+
+    pane(socket)
+    pane(socket)
+
+    expect(await screen.findByRole('button', { name: 'Stop' })).toBeEnabled()
+  })
+
   it('sends one Stop for a double tap, even when the first comes straight back', async () => {
-    const stops = server(409, 'Claude Code is not working on anything, so there is nothing to stop.')
+    const stops = server({
+      status: 409,
+      detail: 'Claude Code is not working on anything, so there is nothing to stop.',
+    })
     render(<Feed projectId="p1" session="s1" running />)
     await working()
     const button = await screen.findByRole('button', { name: 'Stop' })
@@ -153,7 +275,7 @@ describe('the Stop button', () => {
   })
 
   it('takes a deliberate second tap, once the first has had its half second', async () => {
-    const stops = server(409, 'Claude Code is asking something.')
+    const stops = server({ status: 409, detail: 'Claude Code is asking something.' })
     const clock = vi.spyOn(Date, 'now').mockReturnValue(1_000_000)
     render(<Feed projectId="p1" session="s1" running />)
     await working()
@@ -166,23 +288,62 @@ describe('the Stop button', () => {
     await waitFor(() => expect(stops).toHaveLength(2))
   })
 
-  it('can be pressed again if nothing has changed ten seconds later', async () => {
+  it('can be pressed again if the agent was not seen to stop and is still at it ten seconds later', async () => {
     // Still moving on its own, so the waits below work; jumped ahead by hand.
     vi.useFakeTimers({ shouldAdvanceTime: true })
-    server()
+    server({ status: 200, stopped: false })
     render(<Feed projectId="p1" session="s1" running />)
-    await working()
+    const socket = await working()
     fireEvent.click(await screen.findByRole('button', { name: 'Stop' }))
     await screen.findByRole('button', { name: 'Stopping…' })
 
-    act(() => {
-      vi.advanceTimersByTime(9_000)
-    })
+    // The terminal keeps changing all the while.
+    for (let waited = 0; waited < 9_000; waited += 1_500) {
+      act(() => {
+        vi.advanceTimersByTime(1_500)
+      })
+      pane(socket)
+    }
     expect(screen.getByRole('button', { name: 'Stopping…' })).toBeDisabled()
     act(() => {
       vi.advanceTimersByTime(1_000)
     })
 
     expect(screen.getByRole('button', { name: 'Stop' })).toBeEnabled()
+  })
+})
+
+/**
+ * Where no socket can be held open, the feed polls, and its activity is the
+ * server's monitor's: no word on whether the terminal is changing now.
+ */
+describe('the Stop button on a polled feed', () => {
+  it('stays gone after a Stop that landed until the activity moves on', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    let activity = 'working'
+    server({ status: 200, stopped: true }, () => activity)
+    vi.stubGlobal('WebSocket', NoSockets)
+    render(<Feed projectId="p1" session="s1" running />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Stop' }))
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /Stop/ })).not.toBeInTheDocument(),
+    )
+    // The monitor goes on saying "working" for a while yet.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000)
+    })
+    expect(screen.queryByRole('button', { name: /Stop/ })).not.toBeInTheDocument()
+
+    activity = 'idle'
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000)
+    })
+    activity = 'working'
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(3_000)
+    })
+
+    expect(await screen.findByRole('button', { name: 'Stop' })).toBeEnabled()
   })
 })

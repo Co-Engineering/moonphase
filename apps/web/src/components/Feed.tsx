@@ -17,11 +17,23 @@ import { Markdown } from './Markdown'
 const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
 const MAX_ATTACHMENT_MESSAGE = 'Attachments are limited to 15 MB.'
 
-// How long a Stop that went through waits for the activity to change before
-// it can be pressed again. An Escape can arrive and change nothing — the turn
-// was ending anyway — and a button stuck on "Stopping…" would leave no way to
-// try again.
+// How long a Stop that went through, but was not seen to land, says
+// "Stopping…" before it can be pressed again. The server watches the terminal
+// go still after the Escape; when it does not see that, the agent may still be
+// at work, and a button stuck on "Stopping…" would leave no way to try again.
 const STOP_PENDING_MAX_MS = 10_000
+// How long a Stop that landed keeps the button away when nothing else says
+// the agent has started again. Only the polled feed relies on this: its
+// activity is the server's monitor's, which looks every 20 s, goes on calling
+// a still terminal "working" for 45 s, and cannot tell a turn started from the
+// terminal from the one just stopped. Long enough for that "working" to turn
+// "idle", which brings the button back to normal first.
+const STOP_LANDED_MAX_MS = 75_000
+// On the live feed, how long after the last change the socket reported the
+// terminal counts as still. The socket reads it every 1.5 s and reports each
+// change, and a working agent's spinner changes it on every read; this allows
+// for a read or two that came back slowly.
+const PANE_STILL_AFTER_MS = 5_000
 // A second tap on Stop this soon after the first is the same tap twice, not a
 // second request. Sent, it would come back refused (the server takes one Stop
 // per session every few seconds) and put an error under a Stop that worked.
@@ -241,10 +253,38 @@ export function Feed({
   const [sending, setSending] = useState(false)
   const [attachments, setAttachments] = useState<Attachment[]>([])
   // Whether this session's harness has a key that stops it (the server says),
-  // and whether a Stop has been sent that the activity has not answered yet.
+  // whether a Stop is on its way or has not been seen to land yet, and
+  // whether one landed: the terminal went still after the Escape, so the work
+  // the button was for is over, whatever the activity goes on saying.
   const [canInterrupt, setCanInterrupt] = useState(false)
   const [stopping, setStopping] = useState(false)
+  const [stopLanded, setStopLanded] = useState(false)
   const stopTappedAtRef = useRef(0)
+  // Live feed only: whether the terminal is changing now, as a working
+  // agent's spinner keeps it changing. The activity cannot say so in time:
+  // it calls a terminal "working" for 45 s after it last changed, so it would
+  // offer Stop for most of a minute after every turn, stopped or finished.
+  // Every "prompt" message the socket sends is a change it saw, except the
+  // first on each connection, which is the terminal as it was found. After a
+  // Stop lands the count starts again too, so the stopped agent redrawing its
+  // screen once is not taken for it moving.
+  const [paneMoving, setPaneMoving] = useState(false)
+  const paneChangesRef = useRef(0)
+  const paneStillTimerRef = useRef<number | undefined>(undefined)
+  const resetPaneMotion = useCallback(() => {
+    paneChangesRef.current = 0
+    window.clearTimeout(paneStillTimerRef.current)
+    setPaneMoving(false)
+  }, [])
+  const notePaneChange = useCallback(() => {
+    paneChangesRef.current += 1
+    if (paneChangesRef.current < 2) return
+    setPaneMoving(true)
+    // Moving again after a Stop landed is a new turn, which can be stopped.
+    setStopLanded(false)
+    window.clearTimeout(paneStillTimerRef.current)
+    paneStillTimerRef.current = window.setTimeout(() => setPaneMoving(false), PANE_STILL_AFTER_MS)
+  }, [])
 
   const bottomRef = useRef<HTMLDivElement | null>(null)
   const scrollerRef = useRef<HTMLDivElement | null>(null)
@@ -341,6 +381,8 @@ export function Feed({
     setPrompt(null)
     setCanInterrupt(false)
     setStopping(false)
+    setStopLanded(false)
+    resetPaneMotion()
     setAttachments((current) => {
       revokeAttachments(current)
       return []
@@ -409,12 +451,14 @@ export function Feed({
           if (msg.type === 'page') {
             setAvailable(msg.available ?? true)
             setCanInterrupt(msg.can_interrupt === true)
+            resetPaneMotion()
             setEvents(msg.events ?? [])
           } else if (msg.type === 'events') {
             setEvents((current) => merge(current, msg.events ?? []))
           } else if (msg.type === 'prompt') {
             setPrompt(msg.prompt ?? null)
             if (msg.activity) setActivity(msg.activity)
+            notePaneChange()
           } else if (msg.type === 'error') {
             setError(msg.message)
           }
@@ -451,8 +495,9 @@ export function Feed({
       window.clearTimeout(quietTimer)
       socketRef.current?.close()
       socketRef.current = null
+      resetPaneMotion()
     }
-  }, [projectId, session, running, revokeAttachments])
+  }, [projectId, session, running, revokeAttachments, resetPaneMotion, notePaneChange])
 
   useEffect(() => {
     if (pinnedRef.current) bottomRef.current?.scrollIntoView({ block: 'end' })
@@ -493,6 +538,8 @@ export function Feed({
         // The stream will report the result; clearing the prompt immediately
         // stops a tapped button sitting there looking unresponsive.
         setPrompt(null)
+        // Whatever this sets going is new work, which Stop is for.
+        setStopLanded(false)
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err))
       } finally {
@@ -513,17 +560,23 @@ export function Feed({
     setStopping(true)
     setError(null)
     try {
-      await api.interruptFeed(projectId, session)
+      const result = await api.interruptFeed(projectId, session)
+      if (result?.stopped) {
+        setStopping(false)
+        setStopLanded(true)
+        resetPaneMotion()
+      }
     } catch (err) {
       setStopping(false)
       setError(err instanceof Error ? err.message : String(err))
     }
-  }, [projectId, session])
+  }, [projectId, session, resetPaneMotion])
 
-  // The Stop has landed once the activity changes, whatever it changes to:
-  // the button was for the work that was going on, and that is over.
+  // Once the activity changes, whatever it changes to, the work the button
+  // was for is over, and whatever comes next is judged afresh.
   useEffect(() => {
     setStopping(false)
+    setStopLanded(false)
   }, [activity])
 
   useEffect(() => {
@@ -532,10 +585,30 @@ export function Feed({
     return () => window.clearTimeout(timer)
   }, [stopping])
 
+  useEffect(() => {
+    if (!stopLanded) return
+    const timer = window.setTimeout(() => setStopLanded(false), STOP_LANDED_MAX_MS)
+    return () => window.clearTimeout(timer)
+  }, [stopLanded])
+
   // Only someone who could type here, and only while the agent is working on
   // something: a question on screen takes Esc as its answer ("No"), so Stop
-  // goes the moment one appears.
-  const showStop = !readOnly && running && canInterrupt && !prompt && activity === 'working'
+  // goes the moment one appears. On the live feed, working means the terminal
+  // is changing now, which is also what the server checks before it sends.
+  const showStop =
+    !readOnly &&
+    running &&
+    canInterrupt &&
+    !prompt &&
+    activity === 'working' &&
+    !stopLanded &&
+    (!live || paneMoving)
+
+  // Whatever hid the button also ends a "Stopping…" that was never confirmed,
+  // so the next time it shows it can be pressed.
+  useEffect(() => {
+    if (!showStop) setStopping(false)
+  }, [showStop])
 
   // An edit awaiting approval: show its diff with the question, so the answer
   // is made on the change rather than on a file name.
