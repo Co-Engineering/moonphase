@@ -8,22 +8,28 @@
  * computer that was never enrolled is in the same place.
  *
  * What makes this safe to run alongside push: it stays quiet on any device
- * that has a push subscription of its own (that device is already told), and
- * it tags each notification the way the server tags a push for the same
- * session, so two copies of one event replace each other instead of stacking.
+ * that has a push subscription of its own, since that device is already told.
+ * Each session has at most one of these at a time, under a tag of the form the
+ * server's per-session push tag takes, so where a browser lets a page's
+ * notification and a push replace each other, two copies of one event do.
  */
 
 import { useCallback, useState } from 'react'
-import type { ActivityState } from './api'
+import type { ActivityState, Session } from './api'
 import { harnessCopy } from './harness'
 import { isDesktop, revealDesktopWindow } from './desktop'
-import type { SessionRef, Transition } from './sessionActivity'
+import { isSession, type SessionRef, type Transition } from './sessionActivity'
 
 const KEY = 'moonphase.pageNotifications'
 
-/** One tag per session, the same one the server's push uses for it. */
-export function sessionTag(ref: SessionRef): string {
-  return `moonphase-${ref.projectId}-${ref.session}`
+/**
+ * One tag per session, by its id: `moonphase-session-<id>`, the form of the
+ * server's per-session push tag. By id rather than by project and name,
+ * because a session closed and started again under the same name is a
+ * different session, and must not inherit the old one's notification.
+ */
+export function sessionTag(sessionId: string): string {
+  return `moonphase-session-${sessionId}`
 }
 
 /**
@@ -100,28 +106,29 @@ function onWindows(): boolean {
 
 interface Shown {
   notification: Notification
-  sessionId: string
+  ref: SessionRef
   /** The state it announced. Once the session has moved on, it is stale. */
   announced: ActivityState
 }
 
+/** What is on screen now, by session id. */
 const shown = new Map<string, Shown>()
 
-function forget(tag: string, notification: Notification): void {
-  if (shown.get(tag)?.notification === notification) shown.delete(tag)
+function forget(sessionId: string, notification: Notification): void {
+  if (shown.get(sessionId)?.notification === notification) shown.delete(sessionId)
 }
 
 export interface NotifyOptions {
   /** Open the session in this window. */
   onOpen: (ref: SessionRef) => void
-  /** True when Moonphase plays its own sound, so nobody hears two. */
+  /** True when Moonphase's own sound alert has just played for this, so
+   *  nobody hears two. See alertsFor in sessionActivity. */
   silent: boolean
 }
 
 export function notifySession({ session, kind }: Transition, options: NotifyOptions): void {
   if (typeof Notification === 'undefined') return
   const ref = { projectId: session.project_id, session: session.tmux_session }
-  const tag = sessionTag(ref)
   const project = session.project_name ?? 'Moonphase'
   const name = session.display_name ?? session.tmux_session
   const agent = harnessCopy(session.harness).agent
@@ -136,9 +143,9 @@ export function notifySession({ session, kind }: Transition, options: NotifyOpti
   // Closed first rather than left to the tag: a replacement under the same
   // tag arrives without a sound or a banner, and a session that finished an
   // hour ago and is now asking something is news.
-  const previous = shown.get(tag)
+  const previous = shown.get(session.id)
   if (previous) {
-    shown.delete(tag)
+    shown.delete(session.id)
     previous.notification.close()
   }
 
@@ -146,7 +153,7 @@ export function notifySession({ session, kind }: Transition, options: NotifyOpti
   try {
     notification = new Notification(title, {
       body: `${name}: ${what}`,
-      tag: onWindows() ? undefined : tag,
+      tag: onWindows() ? undefined : sessionTag(session.id),
       silent: options.silent,
       // The desktop app's notifications carry the app's own icon already; a
       // browser's would otherwise carry the browser's.
@@ -158,14 +165,14 @@ export function notifySession({ session, kind }: Transition, options: NotifyOpti
     // Some browsers have the constructor and refuse to use it from a page.
     return
   }
-  shown.set(tag, {
+  shown.set(session.id, {
     notification,
-    sessionId: session.id,
+    ref,
     announced: kind === 'waiting' ? 'awaiting_input' : 'idle',
   })
-  notification.onclose = () => forget(tag, notification)
+  notification.onclose = () => forget(session.id, notification)
   notification.onclick = () => {
-    forget(tag, notification)
+    forget(session.id, notification)
     notification.close()
     window.focus()
     revealDesktopWindow()
@@ -175,25 +182,44 @@ export function notifySession({ session, kind }: Transition, options: NotifyOpti
 
 /** Opening a session is reading its notification. */
 export function closeSessionNotification(ref: SessionRef): void {
-  const tag = sessionTag(ref)
-  const entry = shown.get(tag)
-  if (!entry) return
-  shown.delete(tag)
-  entry.notification.close()
+  for (const [id, entry] of shown) {
+    if (entry.ref.projectId !== ref.projectId || entry.ref.session !== ref.session) continue
+    shown.delete(id)
+    entry.notification.close()
+  }
 }
 
 /**
- * Close the ones that are no longer true: a question answered from a phone, or
- * a finished session that was given more to do. A session whose state is not
- * currently known keeps its notification, since nothing says it moved on.
+ * Close the ones that are no longer true: a question answered from a phone, a
+ * finished session that was given more to do, or a session that has been
+ * closed and is no longer in the list at all. `current` is a list the server
+ * has just returned, so missing from it means gone — and a notification for a
+ * gone session is worse than stale, since opening it asks for the session by
+ * name and starts it again. A session whose state is `unknown` keeps its
+ * notification, since nothing says it moved on.
  */
 export function closeStaleNotifications(current: Map<string, ActivityState>): void {
-  for (const [tag, entry] of shown) {
-    const now = current.get(entry.sessionId)
-    if (!now || now === 'unknown' || now === entry.announced) continue
-    shown.delete(tag)
+  for (const [id, entry] of shown) {
+    const now = current.get(id)
+    if (now === 'unknown' || now === entry.announced) continue
+    shown.delete(id)
     entry.notification.close()
   }
+}
+
+/**
+ * Where a click on a session's notification lands: the session if it is still
+ * in the latest list, its project if not. Closing a session keeps its branch,
+ * and attaching to it by name starts it again on that branch — the very thing
+ * closing it was meant to stop — so a notification that outlived its session
+ * (clicked before the next poll could close it) opens the project instead.
+ */
+export function whereToOpen(
+  ref: SessionRef,
+  sessions: Session[] | null,
+): { projectId: string; session?: string } {
+  const exists = sessions?.some((s) => isSession(s, ref)) ?? false
+  return exists ? ref : { projectId: ref.projectId }
 }
 
 /** The tab's title, carrying the count so a background tab still says it. */

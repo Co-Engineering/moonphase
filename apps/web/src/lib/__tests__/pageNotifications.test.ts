@@ -71,14 +71,13 @@ afterEach(() => {
 })
 
 /**
- * The server tags a push for a session this way, and a notification from the
- * page for the same session has to carry the same tag, or one event shows up
- * twice on any device that gets both.
+ * The form the server's per-session push tag takes, so a browser that lets a
+ * page's notification and a push replace each other shows one event once.
  */
 describe('sessionTag', () => {
-  it('names the project and the session', async () => {
+  it('names the session by its id', async () => {
     const { sessionTag } = await load()
-    expect(sessionTag({ projectId: 'p1', session: 'olol' })).toBe('moonphase-p1-olol')
+    expect(sessionTag('s1')).toBe('moonphase-session-s1')
   })
 })
 
@@ -144,7 +143,7 @@ describe('pageNotificationsAllowed', () => {
 })
 
 describe('notifySession', () => {
-  it('says which project and session, under the push tag', async () => {
+  it('says which project and session, under the session’s tag', async () => {
     const { notifySession } = await load()
     notifySession(waitingOn({ activity_detail: 'Do you want to proceed?' }), {
       onOpen: () => {},
@@ -153,7 +152,7 @@ describe('notifySession', () => {
     const [shown] = FakeNotification.shown
     expect(shown.title).toBe('hello_world needs you')
     expect(shown.options.body).toBe('olol: Do you want to proceed?')
-    expect(shown.options.tag).toBe('moonphase-p1-olol')
+    expect(shown.options.tag).toBe('moonphase-session-s1')
   })
 
   it('says finished in the words the server uses', async () => {
@@ -235,6 +234,52 @@ describe('closing notifications', () => {
     notifySession(waitingOn(), { onOpen: () => {}, silent: false })
     closeStaleNotifications(new Map([['s1', 'unknown']]))
     expect(FakeNotification.shown[0].closed).toBe(false)
+  })
+
+  it('closes one whose session has been closed and left the list', async () => {
+    // Clicking it would have asked for the session by name and started it
+    // again on its kept branch.
+    const { closeStaleNotifications, notifySession } = await load()
+    notifySession(waitingOn(), { onOpen: () => {}, silent: false })
+    closeStaleNotifications(new Map([['s2', 'working']]))
+    expect(FakeNotification.shown[0].closed).toBe(true)
+  })
+
+  it('closes only the opened session’s notification, not its neighbours’', async () => {
+    const { closeSessionNotification, notifySession } = await load()
+    notifySession(waitingOn(), { onOpen: () => {}, silent: false })
+    notifySession(waitingOn({ id: 's2', tmux_session: 'other' }), {
+      onOpen: () => {},
+      silent: false,
+    })
+    closeSessionNotification({ projectId: 'p1', session: 'other' })
+    expect(FakeNotification.shown.map((n) => n.closed)).toEqual([false, true])
+  })
+})
+
+/**
+ * A notification can be clicked after its session was closed elsewhere and
+ * before a poll could take it down. Opening that session by name would start
+ * it again on the branch closing it kept, so the click lands on its project.
+ */
+describe('whereToOpen', () => {
+  const ref = { projectId: 'p1', session: 'olol' }
+
+  it('opens the session while it is still in the list', async () => {
+    const { whereToOpen } = await load()
+    expect(whereToOpen(ref, [session()])).toEqual(ref)
+  })
+
+  it('opens only the project once the session has gone', async () => {
+    const { whereToOpen } = await load()
+    expect(whereToOpen(ref, [session({ tmux_session: 'another' })])).toEqual({
+      projectId: 'p1',
+    })
+  })
+
+  it('opens only the project when there is no list to check against', async () => {
+    const { whereToOpen } = await load()
+    expect(whereToOpen(ref, null)).toEqual({ projectId: 'p1' })
   })
 })
 

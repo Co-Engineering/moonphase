@@ -36,13 +36,14 @@ import {
   SessionAccountSwitcher,
 } from './components/AccountPicker'
 import { readSoundAlertPreference } from './lib/soundAlertPreference'
-import { justStartedWaiting, transitions } from './lib/sessionActivity'
+import { alertsFor, withLastKnown } from './lib/sessionActivity'
 import {
   closeSessionNotification,
   closeStaleNotifications,
   notifySession,
   pageNotificationsAllowed,
   titleWithCount,
+  whereToOpen,
 } from './lib/pageNotifications'
 import { Logo } from './components/Logo'
 import { ProjectTerminal } from './components/Terminal'
@@ -367,39 +368,50 @@ function Shell({ email }: { email: string }) {
   // so opening the app to a session that was already waiting doesn't
   // announce itself as new.
   const previousActivityRef = useRef<Map<string, ActivityState> | null>(null)
-  // Read through a ref rather than listed as a dependency: picking a session
+  // Read through refs rather than listed as dependencies: picking a session
   // is not a poll, and re-running this on it would compare a poll with itself.
   const selectedRef = useRef(selected)
   selectedRef.current = selected
+  // The latest list, for a notification clicked long after it went up.
+  const sessionsRef = useRef(sessions.data)
+  sessionsRef.current = sessions.data
   useEffect(() => {
     const list = sessions.data
     if (!list) return
     const previous = previousActivityRef.current
     const current = new Map(list.map((s) => [s.id, liveActivity(s)]))
-    previousActivityRef.current = current
+    previousActivityRef.current = withLastKnown(previous, current)
     closeStaleNotifications(current)
 
     // Selected is not enough: a minimised window or a background tab shows
-    // nothing, and then the sound is the only way to find out.
+    // nothing, and a window beside the one you are typing in is not being
+    // watched either. Then the sound is the way to find out.
     const shown = selectedRef.current
     const onScreen =
-      document.visibilityState === 'visible' && shown?.kind === 'project' && shown.session
+      document.visibilityState === 'visible' &&
+      document.hasFocus() &&
+      shown?.kind === 'project' &&
+      shown.session
         ? { projectId: shown.id, session: shown.session }
         : null
     const preference = readSoundAlertPreference()
-    if (preference.enabled && justStartedWaiting(previous, current, list, onScreen)) {
-      playAlertSound(preference.choice)
-    }
+    const alerts = alertsFor(previous, current, list, {
+      onScreen,
+      soundOn: preference.enabled,
+    })
+    if (alerts.chime) playAlertSound(preference.choice)
 
     // With Moonphase in front the sidebar and the sound already said it.
-    const changed = transitions(previous, current, list)
-    if (changed.length === 0) return
+    if (alerts.notify.length === 0) return
     void (async () => {
       if ((await appHasFocus()) || !(await pageNotificationsAllowed())) return
-      for (const transition of changed) {
+      for (const { transition, silent } of alerts.notify) {
         notifySession(transition, {
-          onOpen: (ref) => selectProject(ref.projectId, ref.session),
-          silent: preference.enabled,
+          onOpen: (ref) => {
+            const target = whereToOpen(ref, sessionsRef.current)
+            selectProject(target.projectId, target.session)
+          },
+          silent,
         })
       }
     })()

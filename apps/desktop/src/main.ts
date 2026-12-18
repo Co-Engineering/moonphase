@@ -89,6 +89,13 @@ function createWindow(): void {
 
   window.on('closed', () => {
     window = null
+    // The page that kept the count is gone with the window, and its own
+    // cleanup never runs on a close. On macOS the app stays in the Dock
+    // (and elsewhere a session window can keep it running), so a count left
+    // here would sit on the icon unchanged however many questions were
+    // answered meanwhile. Reopening the window sends the real one again.
+    waitingCount = 0
+    showBadge()
   })
 }
 
@@ -386,6 +393,10 @@ async function openSessionWindow(
  * session is still waiting, because that is still worth knowing at a glance.
  * Windows has no count on a taskbar icon, only an overlay picture, and goes
  * without; the window title carries the count there.
+ *
+ * macOS shows the count only for an app allowed to notify, which it asks
+ * about the first time the page shows a notification. Until then this does
+ * nothing, without an error, and the user docs say where to switch it on.
  */
 let waitingCount = 0
 
@@ -504,7 +515,11 @@ void app.whenReady().then(() => {
   ipcMain.on('host:set-current', (_event, host) => {
     if (typeof host === 'string' && validApiUrl(host)) configuredApiHost = host
   })
-  ipcMain.on('badge:set', (_event, count) => {
+  ipcMain.on('badge:set', (event, count) => {
+    // The main window keeps the count. A session window loads the same page
+    // with the same preload but does not track the list, and one that ever
+    // did would fight it.
+    if (!window || event.sender !== window.webContents) return
     // Anything but a whole number from zero up is a bug in the page, not a count.
     if (typeof count !== 'number' || !Number.isInteger(count) || count < 0) return
     waitingCount = Math.min(count, 9999)

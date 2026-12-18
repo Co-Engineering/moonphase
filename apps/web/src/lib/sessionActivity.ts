@@ -67,3 +67,65 @@ export function justStartedWaiting(
     (t) => t.kind === 'waiting' && !isSession(t.session, onScreen),
   )
 }
+
+/**
+ * What to compare the next poll against: this one, except that a session
+ * whose state is `unknown` keeps the last state it was seen in.
+ *
+ * `unknown` only says the monitor has not looked lately — a server asleep or
+ * out of reach, with the monitor backing off for minutes at a time. Taken as
+ * a state of its own, a session that was waiting before the gap and is still
+ * waiting after it read as starting to wait all over again, and the same
+ * unanswered question was announced afresh every time the server came back.
+ * The server's push does not do that either: it only knows what it last saw.
+ */
+export function withLastKnown(
+  previous: Map<string, ActivityState> | null,
+  current: Map<string, ActivityState>,
+): Map<string, ActivityState> {
+  const next = new Map(current)
+  for (const [id, state] of current) {
+    const before = previous?.get(id)
+    if (state === 'unknown' && before && before !== 'unknown') next.set(id, before)
+  }
+  return next
+}
+
+/** One page notification to raise, and whether it should keep quiet. */
+export interface PageAlert {
+  transition: Transition
+  silent: boolean
+}
+
+/** What one poll sets off. */
+export interface PollAlerts {
+  /** Play the sound alert. */
+  chime: boolean
+  /** The notifications to raise, where the page may raise them at all. */
+  notify: PageAlert[]
+}
+
+/**
+ * The sound and the notifications for one poll, decided together because
+ * each depends on the other.
+ *
+ * The chime is for one of your sessions starting to wait, other than the one
+ * `onScreen`. A notification keeps quiet only when that chime has sounded
+ * for this very poll, so nobody hears two sounds for one moment. Keeping it
+ * quiet whenever the sound alert was merely switched on made things worse
+ * for having it on: a finished session (which never chimes) and the session
+ * on screen in a window you are not looking at (which does not either) got a
+ * silent banner where, with the sound alert off, they would have had the
+ * system's sound.
+ */
+export function alertsFor(
+  previous: Map<string, ActivityState> | null,
+  current: Map<string, ActivityState>,
+  sessions: Session[],
+  options: { onScreen: SessionRef | null; soundOn: boolean },
+): PollAlerts {
+  const chime =
+    options.soundOn && justStartedWaiting(previous, current, sessions, options.onScreen)
+  const changed = transitions(previous, current, sessions)
+  return { chime, notify: changed.map((transition) => ({ transition, silent: chime })) }
+}

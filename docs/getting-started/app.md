@@ -97,17 +97,23 @@ running. When one of your sessions starts waiting for an answer or finishes,
 and no Moonphase window is the one in front, you get an ordinary system
 notification. Clicking it opens that session, and opening the session yourself
 clears it, as does the session moving on — a question you answered from your
-phone does not stay behind on the computer.
+phone does not stay behind on the computer, and neither does a session closed
+since.
 
 - **The icon counts what is waiting.** On macOS the Dock icon, and on Linux a
   dock or launcher that shows counts, carry the number of your sessions waiting
   on you. It clears while the app has focus and comes back when you switch
   away with something still waiting. Windows has no count on a taskbar icon;
-  the window title says it instead, as `(2) Moonphase`.
+  the window title says it instead, as `(2) Moonphase`. macOS shows the count
+  only once Moonphase may notify you, which it asks the first time a
+  notification arrives; **Badge app icon** under **System Settings →
+  Notifications → Moonphase** is the switch.
 - **No chime for what you are already looking at.** The sound alert
   (**Settings → Notifications → Sound alert**) does not play for the session
-  open on screen, only for the others. With it on, the notifications
-  themselves stay silent, so you never hear two sounds for one event.
+  open in the Moonphase window you are using, only for the others. A
+  notification that arrives together with the chime stays silent, so you
+  never hear two sounds for one event; any other makes the system's usual
+  sound.
 - **To switch it off**, untick **Settings → Notifications → While the app is
   open**. macOS and Windows also let you turn Moonphase's notifications off in
   their own settings, like any other app's.
