@@ -31,9 +31,16 @@ export function SavePoints({ projectId, session }: Props) {
   const [label, setLabel] = useState('')
   const [naming, setNaming] = useState(false)
   const [busy, setBusy] = useState(false)
-  const [confirming, setConfirming] = useState<api.Checkpoint | null>(null)
+  const [confirming, setConfirmingPoint] = useState<api.Checkpoint | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [note, setNote] = useState<string | null>(null)
+  // What the server said when it would not go back because the agent was
+  // working: shown in the dialog, whose button then goes back anyway.
+  const [agentWorking, setAgentWorking] = useState<string | null>(null)
+  const setConfirming = (point: api.Checkpoint | null) => {
+    setConfirmingPoint(point)
+    setAgentWorking(null)
+  }
 
   const data = board.data
 
@@ -50,6 +57,28 @@ export function SavePoints({ projectId, session }: Props) {
       board.reload()
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  // Going back while the agent writes would put files back underneath it, so
+  // the server refuses until the person says to go ahead.
+  async function goBack(point: api.Checkpoint, force: boolean) {
+    setBusy(true)
+    setError(null)
+    setNote(null)
+    try {
+      await api.restoreCheckpoint(projectId, session, point.id, force)
+      setNote(`Back at “${point.label}”. Where you were is still in the list.`)
+      setConfirming(null)
+      board.reload()
+    } catch (err) {
+      if (!force && api.refusalCode(err) === 'agent_working') {
+        setAgentWorking(err instanceof Error ? err.message : String(err))
+      } else {
+        setError(err instanceof Error ? err.message : String(err))
+      }
     } finally {
       setBusy(false)
     }
@@ -170,21 +199,17 @@ export function SavePoints({ projectId, session }: Props) {
               Installed packages are left alone — you will not have to wait for anything
               to reinstall.
             </p>
+            {agentWorking && <div className="banner warn">{agentWorking}</div>}
             <div className="actions">
               <button className="ghost" onClick={() => setConfirming(null)}>
                 Cancel
               </button>
               <button
-                className="primary"
+                className={agentWorking ? 'danger' : 'primary'}
                 disabled={busy}
-                onClick={() =>
-                  void run(
-                    () => api.restoreCheckpoint(projectId, session, confirming.id),
-                    `Back at “${confirming.label}”. Where you were is still in the list.`,
-                  )
-                }
+                onClick={() => void goBack(confirming, agentWorking !== null)}
               >
-                {busy ? 'Going back…' : 'Go back'}
+                {busy ? 'Going back…' : agentWorking ? 'Go back anyway' : 'Go back'}
               </button>
             </div>
           </div>

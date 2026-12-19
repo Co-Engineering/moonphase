@@ -84,6 +84,9 @@ import {
 import { HostDialog } from './components/HostDialog'
 import { RowMenu } from './components/RowMenu'
 import { RenameDialog } from './components/RenameDialog'
+import { Toasts } from './components/Toasts'
+import { showError, showToast } from './lib/toast'
+import { CLOSE_CHECKING, closeAnywayQuestion, loadCloseDetail } from './lib/closing'
 import { ClaudeConfigDialog } from './components/ClaudeConfigDialog'
 
 export function App() {
@@ -248,7 +251,7 @@ async function signOut(): Promise<void> {
 type ShareTarget = { kind: 'servers' | 'projects'; id: string; name: string }
 type ConfigureTarget = { projectId: string; projectName: string; session?: string }
 
-function Shell({ email }: { email: string }) {
+export function Shell({ email }: { email: string }) {
   // A session is part of the selection rather than a tab inside a project:
   // it is the thing you are actually looking at, so it belongs in the place
   // that says what you are looking at.
@@ -479,18 +482,39 @@ function Shell({ email }: { email: string }) {
   // by that name again, and since a closed session's branch is deliberately
   // kept, the server quietly started a new one right back on it — so closing
   // your only session never actually let you start a clean one.
+  //
+  // A close the server refused because the session's uncommitted work could
+  // not be kept turns into a question, asked where the menu was: the menu has
+  // closed by the time the answer comes back.
   const closeSession = useCallback(
     (projectId: string, tmuxSession: string) => {
-      void api.deleteSession(projectId, tmuxSession).then(() => {
-        setSelected((current) =>
-          current?.kind === 'project' &&
-          current.id === projectId &&
-          current.session === tmuxSession
-            ? { kind: 'project', id: projectId }
-            : current,
+      const attempt = (force: boolean) =>
+        api.deleteSession(projectId, tmuxSession, force).then(
+          () => {
+            setSelected((current) =>
+              current?.kind === 'project' &&
+              current.id === projectId &&
+              current.session === tmuxSession
+                ? { kind: 'project', id: projectId }
+                : current,
+            )
+            reloadAll()
+          },
+          (err) => {
+            const question = force ? null : closeAnywayQuestion(err, tmuxSession)
+            if (question) {
+              showToast(question, {
+                tone: 'error',
+                action: { label: 'Close anyway', danger: true, run: () => void attempt(true) },
+              })
+            } else {
+              showError(`Could not close ${tmuxSession}`, err)
+            }
+            // The agent may have been stopped before the refusal.
+            reloadAll()
+          },
         )
-        reloadAll()
-      })
+      void attempt(false)
     },
     [reloadAll],
   )
@@ -529,13 +553,27 @@ function Shell({ email }: { email: string }) {
   // session to then go find it themselves.
   const duplicateSession = useCallback(
     (projectId: string, tmuxSession: string) => {
-      void api.duplicateSession(projectId, tmuxSession).then((created) => {
-        setStartNote(created.start_note ? { projectId, note: created.start_note } : null)
-        selectProject(projectId, created.tmux_session)
+      void api.duplicateSession(projectId, tmuxSession).then(
+        (created) => {
+          setStartNote(created.start_note ? { projectId, note: created.start_note } : null)
+          selectProject(projectId, created.tmux_session)
+          reloadAll()
+        },
+        (err) => showError(`Could not duplicate ${tmuxSession}`, err),
+      )
+    },
+    [reloadAll, selectProject],
+  )
+
+  // Said in a toast, because the menu it was chosen from has already closed.
+  const deleteProject = useCallback(
+    (project: Project) => {
+      void api.deleteProject(project.id).then(reloadAll, (err) => {
+        showError(`Could not remove ${project.name}`, err)
         reloadAll()
       })
     },
-    [reloadAll, selectProject],
+    [reloadAll],
   )
 
   // A notification names the thing that needs answering, and tapping it has to
@@ -692,10 +730,10 @@ function Shell({ email }: { email: string }) {
                         disabledReason:
                           server.access === 'admin' ? undefined : 'not yours',
                         onSelect: () =>
-                          void api
-                            .deleteServer(server.id)
-                            .then(reloadAll)
-                            .catch(() => reloadAll()),
+                          void api.deleteServer(server.id).then(reloadAll, (err) => {
+                            showError(`Could not remove ${server.name}`, err)
+                            reloadAll()
+                          }),
                       },
                     ]}
                   />
@@ -734,9 +772,7 @@ function Shell({ email }: { email: string }) {
                           name: project.name,
                         })
                       }
-                      onRemove={(project) =>
-                        void api.deleteProject(project.id).then(reloadAll)
-                      }
+                      onRemove={deleteProject}
                       onRename={(item) =>
                         setRenaming({
                           kind: 'project',
@@ -815,7 +851,7 @@ function Shell({ email }: { email: string }) {
                       name: item.name,
                     })
                   }
-                  onRemove={(item) => void api.deleteProject(item.id).then(reloadAll)}
+                  onRemove={deleteProject}
                   onRename={(item) =>
                     setRenaming({ kind: 'project', id: item.id, name: item.name })
                   }
@@ -989,6 +1025,8 @@ function Shell({ email }: { email: string }) {
           </>
         )}
       </main>
+
+      <Toasts />
 
       {showHost && <HostDialog onClose={() => setShowHost(false)} />}
 
@@ -1422,8 +1460,8 @@ function ProjectRow({
               {
                 label: 'Close session',
                 danger: true,
-                detail:
-                  'Ends the agent and removes its worktree. Its branch is kept.',
+                detail: CLOSE_CHECKING,
+                confirmDetail: () => loadCloseDetail(project.id, session.tmux_session),
                 disabledReason:
                   session.is_mine || project.access === 'admin'
                     ? undefined
@@ -1563,6 +1601,36 @@ export function ProjectView({
       setBusy(false)
     }
   }
+
+  // Closing deletes the checkout, so it asks first and says what is kept —
+  // the bare button used to close on a single tap, which is a lot of work to
+  // lose to a thumb on the way to "window". When the server could not keep the
+  // uncommitted work, the same place asks whether to close anyway.
+  const [closing, setClosing] = useState<{
+    session: string
+    text: string
+    anyway: boolean
+  } | null>(null)
+  const askToClose = (name: string) => {
+    setClosing({ session: name, text: CLOSE_CHECKING, anyway: false })
+    void loadCloseDetail(project.id, name).then((text) =>
+      setClosing((current) =>
+        current?.session === name && !current.anyway ? { ...current, text } : current,
+      ),
+    )
+  }
+  const confirmClose = (name: string, force: boolean) =>
+    act(async () => {
+      try {
+        await api.deleteSession(project.id, name, force)
+      } catch (err) {
+        const question = force ? null : closeAnywayQuestion(err, name)
+        setClosing(question ? { session: name, text: question, anyway: true } : null)
+        if (!question) throw err
+        return
+      }
+      setClosing(null)
+    })
 
   // Replaced on every start, so it never describes some other session.
   const noteStart = (started: Session) => {
@@ -1891,7 +1959,10 @@ export function ProjectView({
             ) : (
               <div className="session-list">
                 {sessions.map((item) => (
-                  <div className="session-card" key={item.id}>
+                  <div
+                    className={`session-card${closing?.session === item.tmux_session ? ' closing' : ''}`}
+                    key={item.id}
+                  >
                     <button className="session-enter" onClick={() => onEnter(item.tmux_session)}>
                       <span className={`dot activity-${liveActivity(item)}`} />
                       <span className="session-name">{item.display_name ?? item.tmux_session}</span>
@@ -1962,12 +2033,27 @@ export function ProjectView({
                         className="ghost danger"
                         disabled={busy}
                         title="Close this session. Its branch is kept."
-                        onClick={() =>
-                          void act(() => api.deleteSession(project.id, item.tmux_session))
-                        }
+                        onClick={() => askToClose(item.tmux_session)}
                       >
                         close
                       </button>
+                    )}
+                    {closing?.session === item.tmux_session && (
+                      <div className="session-close-confirm">
+                        <span className="hint">{closing.text}</span>
+                        <span className="row-menu-confirm">
+                          <button
+                            className="danger"
+                            disabled={busy}
+                            onClick={() => void confirmClose(item.tmux_session, closing.anyway)}
+                          >
+                            {closing.anyway ? 'Close anyway' : 'Close session'}
+                          </button>
+                          <button disabled={busy} onClick={() => setClosing(null)}>
+                            Cancel
+                          </button>
+                        </span>
+                      </div>
                     )}
                   </div>
                 ))}

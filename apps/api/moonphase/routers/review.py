@@ -18,7 +18,18 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from .. import activity, changes, checkpoints, digest, queries, runtime, search, sessions, ssh
+from .. import (
+    activity,
+    changes,
+    checkpoints,
+    digest,
+    queries,
+    runtime,
+    search,
+    sessions,
+    ssh,
+    workspaces,
+)
 from .. import harness as harness_registry
 from ..auth import Principal, current_principal
 from ..db import user_session
@@ -384,15 +395,16 @@ async def save_checkpoint(
         principal.claims, ctx.project, session_harness, session_name
     )
     try:
-        ok, detail = await checkpoints.save(
-            conn_ssh,
-            ctx.container,
-            space.workdir,
-            label,
-            author_name=workspace_profile.git_user_name or (principal.email or "Moonphase"),
-            author_email=workspace_profile.git_user_email
-            or (principal.email or "moonphase@localhost"),
-        )
+        async with workspaces.worktree_lock(ctx.container, space.workdir):
+            ok, detail = await checkpoints.save(
+                conn_ssh,
+                ctx.container,
+                space.workdir,
+                label,
+                author_name=workspace_profile.git_user_name or (principal.email or "Moonphase"),
+                author_email=workspace_profile.git_user_email
+                or (principal.email or "moonphase@localhost"),
+            )
     except SSHError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     if not ok:
@@ -409,15 +421,32 @@ async def restore_checkpoint(
     name: str,
     checkpoint: str,
     principal: Principal = Depends(current_principal),
+    force: bool = False,
 ) -> CheckpointsOut:
     """Put the files back to a save point.
 
     Nothing is destroyed: the current state is saved as its own point first, so
     the undo has an undo.
+
+    Refused with 409 while the agent is working, unless `force`. Its next write
+    would land on top of the files being put back, or between the "Before going
+    back" save and the restore, and then neither point is what it says it is.
     """
     ctx, space, session_name, row = await _own_session(principal, project_id, name)
     if not checkpoint.isalnum() or len(checkpoint) < 7:
         raise HTTPException(status_code=422, detail="That is not a save point.")
+    if not force and str(row.get("activity")) == activity.ActivityState.WORKING:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "agent_working",
+                "message": (
+                    "The agent is working in this session right now, and going back "
+                    "would change files underneath it. Wait until it stops, or go "
+                    "back anyway."
+                ),
+            },
+        )
 
     conn_ssh = await ssh.pool.get(ctx.target)
     board = await checkpoints.board(conn_ssh, ctx.container, space.workdir)
@@ -430,16 +459,17 @@ async def restore_checkpoint(
         principal.claims, ctx.project, session_harness, session_name
     )
     try:
-        ok, detail = await checkpoints.restore(
-            conn_ssh,
-            ctx.container,
-            space.workdir,
-            checkpoint,
-            f"Went back to: {target.label}",
-            author_name=workspace_profile.git_user_name or (principal.email or "Moonphase"),
-            author_email=workspace_profile.git_user_email
-            or (principal.email or "moonphase@localhost"),
-        )
+        async with workspaces.worktree_lock(ctx.container, space.workdir):
+            ok, detail = await checkpoints.restore(
+                conn_ssh,
+                ctx.container,
+                space.workdir,
+                checkpoint,
+                f"Went back to: {target.label}",
+                author_name=workspace_profile.git_user_name or (principal.email or "Moonphase"),
+                author_email=workspace_profile.git_user_email
+                or (principal.email or "moonphase@localhost"),
+            )
     except SSHError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     if not ok:

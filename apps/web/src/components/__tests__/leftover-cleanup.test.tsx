@@ -60,7 +60,51 @@ describe('LeftoverCleanup', () => {
     await screen.findByText(/^Freed/)
     const post = calls.find((c) => c.method === 'POST')
     expect(post?.url).toContain('/api/projects/p1/leftovers/clean')
-    expect(post?.body).toEqual({ names: ['old-1', 'old-2'] })
+    expect(post?.body).toEqual({ names: ['old-1', 'old-2'], force: false })
+  })
+
+  it('keeps a folder whose uncommitted work could not be saved, and asks before deleting it', async () => {
+    const posts: unknown[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init?: RequestInit) => {
+        if (init?.method !== 'POST') {
+          return json({
+            sessions: [
+              { name: 'big-work', bytes: 9e9, modified_at: '2026-09-01T00:00:00Z' },
+              { name: 'old', bytes: 1e9, modified_at: '2026-09-02T00:00:00Z' },
+            ],
+            total_bytes: 1e10,
+          })
+        }
+        const body = JSON.parse(String(init.body))
+        posts.push(body)
+        return body.force
+          ? json({ removed: ['big-work'], freed_bytes: 9e9, kept: [], saved: [] })
+          : json({
+              removed: ['old'],
+              freed_bytes: 1e9,
+              kept: [{ name: 'big-work', reason: '4210 uncommitted files, 312.0 MB' }],
+              saved: ['old'],
+            })
+      }),
+    )
+    render(<LeftoverCleanup projectId="p1" onClose={() => {}} />)
+
+    fireEvent.click(await screen.findByRole('button', { name: 'Delete 2 folders' }))
+
+    await screen.findByText('4210 uncommitted files, 312.0 MB')
+    expect(screen.getByText(/Kept 1 folder/)).toBeTruthy()
+    expect(screen.getByText(/Uncommitted changes in old were kept in a hidden snapshot/)).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: 'Delete anyway' }))
+
+    await waitFor(() => expect(screen.getByText(/^Freed 10\.0 GB/)).toBeTruthy())
+    expect(posts).toEqual([
+      { names: ['big-work', 'old'], force: false },
+      { names: ['big-work'], force: true },
+    ])
+    expect(screen.queryByRole('button', { name: 'Delete anyway' })).toBeNull()
   })
 
   it('says so when there is nothing to clean', async () => {

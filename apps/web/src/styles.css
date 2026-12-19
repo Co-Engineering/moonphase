@@ -530,6 +530,70 @@ pre {
   flex: 1;
 }
 
+/* Toasts: what an action from a menu that has already closed has to say.
+   Coloured like the banners, so an error reads the same wherever it shows. */
+.toasts {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(420px, calc(100vw - 32px));
+}
+
+.toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 10px 10px 12px;
+  border: 1px solid;
+  border-radius: var(--radius);
+  font-size: 13px;
+  line-height: 1.5;
+  box-shadow: 0 10px 30px rgb(0 0 0 / 45%);
+}
+
+.toast.error {
+  background: #2a1620;
+  border-color: #5d2b39;
+  color: #ffa8b8;
+}
+
+.toast.info {
+  background: #16202a;
+  border-color: #2b475d;
+  color: #a8d4ff;
+}
+
+.toast-message {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.toast button {
+  flex: none;
+  padding: 3px 10px;
+  font-size: 12px;
+}
+
+.toast button.toast-dismiss {
+  padding: 0 6px;
+  font-size: 16px;
+  line-height: 1.4;
+  color: inherit;
+}
+
+@media (max-width: 720px) {
+  .toasts {
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    max-width: none;
+  }
+}
+
 .keyblock {
   background: var(--bg-input);
   border: 1px solid var(--border-strong);
@@ -2725,6 +2789,23 @@ button.linkish:hover:not(:disabled) {
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 4px 8px 4px 4px;
+}
+
+/* Asking before closing: the question takes a line of its own under the row. */
+.session-card.closing {
+  flex-wrap: wrap;
+}
+
+.session-close-confirm {
+  flex-basis: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 8px 8px;
+}
+
+.session-close-confirm .hint {
+  margin: 0;
 }
 
 .session-enter {

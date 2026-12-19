@@ -40,7 +40,9 @@ Click a **project** rather than a session and you get its session list, with
 **New session** to add another and **close** to remove one. Several sessions in
 one project is the ordinary way to work: each gets its own home, its own git
 worktree and its own branch, so one can refactor while another chases a bug.
-Closing one keeps its branch.
+Closing one asks first and keeps its branch, and what it had not committed goes
+into a hidden snapshot that comes back if you open a session with the same name
+again — see [sessions](../concepts/sessions.md).
 
 Each project runs one harness, chosen when it is created: Claude Code, or
 [Antigravity](../guides/antigravity.md) once it is connected.
