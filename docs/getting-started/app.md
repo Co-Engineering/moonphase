@@ -90,6 +90,37 @@ It asks for the address of your Moonphase — the same one you use in a browser,
 like `https://moonphase.example.com`. It is remembered, and you can change it
 later from **Host** at the bottom of the sidebar.
 
+### Notifications on a computer
+
+The desktop app cannot receive push, so it tells you itself while it is
+running. When one of your sessions starts waiting for an answer or finishes,
+and no Moonphase window is the one in front, you get an ordinary system
+notification. Clicking it opens that session, and opening the session yourself
+clears it, as does the session moving on — a question you answered from your
+phone does not stay behind on the computer, and neither does a session closed
+since.
+
+- **The icon counts what is waiting.** On macOS the Dock icon, and on Linux a
+  dock or launcher that shows counts, carry the number of your sessions waiting
+  on you. It clears while the app has focus and comes back when you switch
+  away with something still waiting. Windows has no count on a taskbar icon;
+  the window title says it instead, as `(2) Moonphase`. macOS shows the count
+  only once Moonphase may notify you, which it asks the first time a
+  notification arrives; **Badge app icon** under **System Settings →
+  Notifications → Moonphase** is the switch.
+- **No chime for what you are already looking at.** The sound alert
+  (**Settings → Notifications → Sound alert**) does not play for the session
+  open in the Moonphase window you are using, only for the others. A
+  notification that arrives together with the chime stays silent, so you
+  never hear two sounds for one event; any other makes the system's usual
+  sound.
+- **To switch it off**, untick **Settings → Notifications → While the app is
+  open**. macOS and Windows also let you turn Moonphase's notifications off in
+  their own settings, like any other app's.
+
+With the app closed nothing can reach the computer. Enable push on your phone
+for that.
+
 ## On a phone
 
 There is no App Store or Play Store download. Moonphase installs from its own
@@ -133,8 +164,11 @@ talks to.
 
 ## Or just use a browser
 
-Nothing has to be installed at all. Every feature except notifications works in
-an ordinary tab, on any device.
+Nothing has to be installed at all. Every feature except push notifications
+works in an ordinary tab, on any device. A tab you keep open can still tell you
+when a session needs you: switch on **Settings → Notifications → While the app
+is open**, and the tab's title carries the count of sessions waiting either
+way. On a device enabled for push it stays quiet, since push already covers it.
 
 Chrome and Edge on a desktop will also offer to install the page as its own
 window — the icon at the right of the address bar. That is the same app as the

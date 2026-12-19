@@ -166,6 +166,16 @@ the notification shade rather than a counter kept in the worker, because a
 service worker is stopped and restarted at the browser's discretion and any
 total it held would be wrong by morning.
 
+Push does not reach the desktop app: Electron ships no push service, and its
+page is loaded from disk, where a service worker cannot register. So while it
+runs, the page raises notifications itself from the session list it already
+polls, on the same two events a push is sent for, one per session at a time,
+and the app's icon counts the sessions waiting on you. A browser can do the
+same as a fallback when switched on, and stays quiet on any device that has a
+push subscription of its own, so nothing arrives twice. This only works while
+the app is open; the phone is still how you hear about anything with every
+window closed.
+
 ## The harness seam
 
 `harness/base.py` defines what Moonphase needs to know about a coding agent:

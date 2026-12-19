@@ -32,6 +32,8 @@ import { accountName } from '../components/AccountPicker'
 import { harnessCopy } from '../lib/harness'
 import { playAlertSound, soundChoiceLabel, SOUND_CHOICES, type SoundChoice } from '../lib/sound'
 import { useSoundAlertPreference } from '../lib/soundAlertPreference'
+import { isDesktop } from '../lib/desktop'
+import { usePageNotificationPreference } from '../lib/pageNotifications'
 
 interface Props {
   onClose: () => void
@@ -1743,8 +1745,30 @@ function NotificationsPanel({ run }: { run: Runner }) {
   const [notice, setNotice] = useState<string | null>(null)
   const [working, setWorking] = useState(false)
   const [soundPreference, updateSoundPreference] = useSoundAlertPreference()
+  const [pageNotifications, setPageNotifications] = usePageNotificationPreference()
 
   const support = pushSupport()
+  // Absent in some embedded browsers and in older iOS outside the home
+  // screen, where there is nothing this switch could turn on.
+  const canNotifyHere = typeof Notification !== 'undefined'
+
+  // A browser asks here, because someone pressed something; the poll that
+  // raises these never asks on its own. Electron answers without asking.
+  const togglePageNotifications = async (on: boolean) => {
+    setError(null)
+    if (on && !isDesktop() && Notification.permission !== 'granted') {
+      const permission = await Notification.requestPermission()
+      if (permission !== 'granted') {
+        setError(
+          permission === 'denied'
+            ? 'Notifications are blocked for this site. Allow them in your browser settings.'
+            : 'Notification permission was dismissed.',
+        )
+        return
+      }
+    }
+    setPageNotifications(on)
+  }
 
   const load = useCallback(async () => {
     try {
@@ -1858,6 +1882,29 @@ function NotificationsPanel({ run }: { run: Runner }) {
               Send a test
             </button>
           )}
+        </div>
+      )}
+
+      {canNotifyHere && (
+        <div style={{ marginTop: 18 }}>
+          <h3>While the app is open</h3>
+          <p className="hint">
+            {isDesktop()
+              ? 'A notification from this app when one of your sessions starts waiting or ' +
+                'finishes while the app is in the background. Where the dock supports it, ' +
+                'the icon also counts the sessions waiting on you.'
+              : 'For a computer that is not enabled for push: a notification from this tab ' +
+                'when one of your sessions starts waiting or finishes while the tab is in the ' +
+                'background. Once push is enabled here this stays quiet, so nothing arrives twice.'}
+          </p>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={pageNotifications}
+              onChange={(e) => void togglePageNotifications(e.target.checked)}
+            />
+            <span>Show a notification when a session needs me or finishes</span>
+          </label>
         </div>
       )}
 

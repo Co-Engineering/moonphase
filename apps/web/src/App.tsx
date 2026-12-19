@@ -36,7 +36,15 @@ import {
   SessionAccountSwitcher,
 } from './components/AccountPicker'
 import { readSoundAlertPreference } from './lib/soundAlertPreference'
-import { justStartedWaiting } from './lib/sessionActivity'
+import { alertsFor, withLastKnown } from './lib/sessionActivity'
+import {
+  closeSessionNotification,
+  closeStaleNotifications,
+  notifySession,
+  pageNotificationsAllowed,
+  titleWithCount,
+  whereToOpen,
+} from './lib/pageNotifications'
 import { Logo } from './components/Logo'
 import { ProjectTerminal } from './components/Terminal'
 import { Auth } from './routes/Auth'
@@ -65,7 +73,14 @@ import { Feed } from './components/Feed'
 import { Share } from './components/Share'
 import { Attention, waiting } from './components/Attention'
 import { SessionWindow } from './routes/SessionWindow'
-import { announceApiHost, isMacDesktop, openSessionWindow, sessionWindowUrl } from './lib/desktop'
+import {
+  announceApiHost,
+  appHasFocus,
+  isMacDesktop,
+  openSessionWindow,
+  sessionWindowUrl,
+  setDockBadge,
+} from './lib/desktop'
 import { HostDialog } from './components/HostDialog'
 import { RowMenu } from './components/RowMenu'
 import { RenameDialog } from './components/RenameDialog'
@@ -332,23 +347,6 @@ function Shell({ email }: { email: string }) {
     'claude_code'
   const environments = useResource(() => api.environments(), [])
 
-  // A sound for the case push notifications don't cover: sitting right here
-  // with the app open, looking at a different session than the one that just
-  // started waiting. Compares this poll's activity against the previous
-  // one — null on the first poll, deliberately, so opening the app to a
-  // session that was already waiting doesn't announce itself as new.
-  const previousActivityRef = useRef<Map<string, ActivityState> | null>(null)
-  useEffect(() => {
-    const list = sessions.data
-    if (!list) return
-    const current = new Map(list.map((s) => [s.id, liveActivity(s)]))
-    const preference = readSoundAlertPreference()
-    if (preference.enabled && justStartedWaiting(previousActivityRef.current, current, list)) {
-      playAlertSound(preference.choice)
-    }
-    previousActivityRef.current = current
-  }, [sessions.data])
-
   // Opening the app, or coming back to it, tidies the notification shade:
   // notifications for sessions that have moved on are closed and the icon's
   // count is recomputed from what is left (see tidyNotifications). Only ever
@@ -393,6 +391,85 @@ function Shell({ email }: { email: string }) {
     setSelected({ kind: 'project', id, session })
     setShowSidebar(false)
   }, [])
+
+  // What this poll says that the previous one did not, told the ways push
+  // does not cover. A sound for sitting right here while one of your sessions
+  // starts waiting — but not the one already in front of you, whose question
+  // you can watch appear. And where push cannot reach at all (the desktop
+  // app, or a computer never enrolled), a notification from the page while
+  // the window is in the background. Null on the first poll, deliberately,
+  // so opening the app to a session that was already waiting doesn't
+  // announce itself as new.
+  const previousActivityRef = useRef<Map<string, ActivityState> | null>(null)
+  // Read through refs rather than listed as dependencies: picking a session
+  // is not a poll, and re-running this on it would compare a poll with itself.
+  const selectedRef = useRef(selected)
+  selectedRef.current = selected
+  // The latest list, for a notification clicked long after it went up.
+  const sessionsRef = useRef(sessions.data)
+  sessionsRef.current = sessions.data
+  useEffect(() => {
+    const list = sessions.data
+    if (!list) return
+    const previous = previousActivityRef.current
+    const current = new Map(list.map((s) => [s.id, liveActivity(s)]))
+    previousActivityRef.current = withLastKnown(previous, current)
+    closeStaleNotifications(current)
+
+    // Selected is not enough: a minimised window or a background tab shows
+    // nothing, and a window beside the one you are typing in is not being
+    // watched either. Then the sound is the way to find out.
+    const shown = selectedRef.current
+    const onScreen =
+      document.visibilityState === 'visible' &&
+      document.hasFocus() &&
+      shown?.kind === 'project' &&
+      shown.session
+        ? { projectId: shown.id, session: shown.session }
+        : null
+    const preference = readSoundAlertPreference()
+    const alerts = alertsFor(previous, current, list, {
+      onScreen,
+      soundOn: preference.enabled,
+    })
+    if (alerts.chime) playAlertSound(preference.choice)
+
+    // With Moonphase in front the sidebar and the sound already said it.
+    if (alerts.notify.length === 0) return
+    void (async () => {
+      if ((await appHasFocus()) || !(await pageNotificationsAllowed())) return
+      for (const { transition, silent } of alerts.notify) {
+        notifySession(transition, {
+          onOpen: (ref) => {
+            const target = whereToOpen(ref, sessionsRef.current)
+            selectProject(target.projectId, target.session)
+          },
+          silent,
+        })
+      }
+    })()
+  }, [sessions.data, selectProject])
+
+  // Opening a session is reading whatever notification it raised.
+  useEffect(() => {
+    if (selected?.kind === 'project' && selected.session) {
+      closeSessionNotification({ projectId: selected.id, session: selected.session })
+    }
+  }, [selected])
+
+  // The count of sessions waiting on you, wherever there is room to show it
+  // outside the page: the app's icon in the desktop app (which hides it while
+  // the app has focus), and the title, which is what a background tab or a
+  // Windows taskbar entry, with no count of its own, still shows.
+  const waitingCount = waiting(sessions.data ?? []).length
+  useEffect(() => {
+    setDockBadge(waitingCount)
+    document.title = titleWithCount(waitingCount)
+    return () => {
+      setDockBadge(0)
+      document.title = titleWithCount(0)
+    }
+  }, [waitingCount])
 
   // Closing a session you are currently looking at must drop you back at the
   // project rather than leaving `selected` pointing at a session that no
