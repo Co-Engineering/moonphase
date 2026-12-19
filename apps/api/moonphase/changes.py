@@ -222,14 +222,23 @@ if [ -n "$SCRATCH" ]; then
     # the limit rather than under it.
     if [ "$COUNT" -le {MAX_UNTRACKED_FILES} ] 2>/dev/null \\
         && [ "$BYTES" -le {MAX_UNTRACKED_BYTES} ] 2>/dev/null; then
-      # --ignore-errors: a nested repository with no commit yet fails the
-      # whole add without it, and one such directory should not cost every
-      # other new file its lines. No split index, which would write a shared
-      # index file into the repository's own git directory.
-      if [ -s "$LARGE" ]; then
-        # The whole worktree but the large files, each named exactly: a
-        # literal pathspec, so a "[1]" or "*" in a name is not a pattern.
-        {{ printf ':/\\000'; sed -z 's|^\\./|:(exclude,literal)|' < "$LARGE"; }} \\
+      # Nested repositories stay out of it, as ls-files names them: with a
+      # trailing slash. Older git (2.39) refused one with no commit yet and,
+      # without --ignore-errors, failed the whole add. Newer git (2.56) only
+      # checks for a commit when it hashes, which `add -N` never does, so it
+      # records the repository, and the diff below then fails for every file.
+      # Either way one such directory cost every other new file its lines.
+      # They are still listed, from ls-files, as new.
+      # --ignore-errors for anything else one file can fail on. No split
+      # index, which would write a shared index file into the repository's
+      # own git directory.
+      NESTED="$SCRATCH/nested"
+      grep -z '/$' < "$LISTED" > "$NESTED" 2>/dev/null
+      if [ -s "$LARGE" ] || [ -s "$NESTED" ]; then
+        # The whole worktree but those, each named exactly: a literal
+        # pathspec, so a "[1]" or "*" in a name is not a pattern.
+        {{ printf ':/\\000'; sed -z 's|^\\./|:(exclude,literal)|' < "$LARGE"; \\
+          sed -z 's|/$||; s|^|:(exclude,literal)|' < "$NESTED"; }} \\
           > "$SCRATCH/pathspec"
         git -c core.splitIndex=false add -N -A --ignore-errors \\
           --pathspec-from-file="$SCRATCH/pathspec" --pathspec-file-nul >/dev/null 2>&1

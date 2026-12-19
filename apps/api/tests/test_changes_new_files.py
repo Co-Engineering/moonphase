@@ -251,8 +251,9 @@ def test_files_already_tracked_still_diff_when_new_ones_are_capped(
 def test_a_nested_repository_with_no_commit_does_not_cost_the_rest_their_lines(
     repo: Repo,
 ) -> None:
-    """`git add` refuses a nested repository with nothing checked out, and
-    without --ignore-errors that one refusal dropped every other new file."""
+    """Older git refuses to add a nested repository with nothing checked out,
+    which dropped every other new file; newer git (2.56) adds it under -N and
+    the diff then fails as a whole. Kept out of the add, it costs nothing."""
     repo.git(repo.path, "init", "-q", "scaffold")
     repo.write("new.py", "a\nb\n")
 
@@ -260,6 +261,26 @@ def test_a_nested_repository_with_no_commit_does_not_cost_the_rest_their_lines(
 
     assert _by_path(found)["new.py"].added == 2
     assert "scaffold/" in _by_path(found)
+
+
+@needs_git
+def test_a_nested_repository_is_listed_but_kept_out_of_the_diff(repo: Repo) -> None:
+    """Pins the exclusion on any git: with a commit checked out, a nested
+    repository in the scratch index showed up in the patch as a submodule.
+    Whether git refuses or records one without a commit depends on its
+    version, so none of them go into the add."""
+    nested = repo.path / "vendored"
+    repo.git(repo.path, "init", "-q", "vendored")
+    (nested / "lib.py").write_text("x\n")
+    repo.git(nested, "add", "lib.py")
+    repo.git(nested, "commit", "-qm", "x")
+    repo.write("new.py", "a\n")
+
+    found = repo.changes()
+
+    assert _by_path(found)["new.py"].added == 1
+    assert _by_path(found)["vendored/"].status == "untracked"
+    assert "Subproject commit" not in found.patch
 
 
 @needs_git
