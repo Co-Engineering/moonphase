@@ -310,7 +310,15 @@ function Shell({ email }: { email: string }) {
   const profile = useResource(() => api.profile(), [])
   // Every session, in one query and without touching a server. Listing what
   // exists must not cost a connection to a machine that may be asleep.
-  const sessions = useResource(() => api.allSessions(), [], { pollMs: 10000 })
+  //
+  // With the sound alert on, this keeps polling while the window is hidden:
+  // the alert below is driven by it, and it matters most when this window is
+  // out of sight, such as in the desktop app, which has no push, with a
+  // session popped out into its own window and this one minimised.
+  const sessions = useResource(() => api.allSessions(), [], {
+    pollMs: 10000,
+    pollWhileHidden: () => readSoundAlertPreference().enabled,
+  })
   // Per harness: an Antigravity project or session gets Antigravity accounts,
   // never Claude's, which the backend would refuse for it.
   const accounts = useHarnessAccounts(projects.data, sessions.data, harnesses.data)

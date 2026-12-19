@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import * as api from '../lib/api'
 import { useResource } from '../lib/useResource'
 
@@ -20,9 +20,22 @@ interface Props {
 }
 
 export function Changes({ projectId, session }: Props) {
-  const changes = useResource(() => api.changes(projectId, session), [projectId, session], {
-    pollMs: 15000,
-  })
+  // The last full answer, and whose it was. A poll that finds nothing new gets
+  // back a marker rather than the same patch again, and this is what keeps
+  // showing in the meantime.
+  const held = useRef<{ key: string; data: api.Changes } | null>(null)
+  const key = `${projectId}/${session}`
+  const changes = useResource(
+    async () => {
+      const last = held.current?.key === key ? held.current.data : null
+      const next = await api.changes(projectId, session, last?.version || undefined)
+      if (next.unchanged && last) return last
+      held.current = { key, data: next }
+      return next
+    },
+    [projectId, session],
+    { pollMs: 15000 },
+  )
   const [open, setOpen] = useState<string | null>(null)
 
   const data = changes.data
@@ -59,9 +72,11 @@ export function Changes({ projectId, session }: Props) {
                 onClick={() => setOpen(open === file.path ? null : file.path)}
               >
                 <span className={`file-status status-${file.status}`}>
-                  {file.status === 'untracked' ? 'new' : file.status === 'binary' ? 'bin' : '~'}
+                  {statusLabel(file.status)}
                 </span>
-                <span className="file-path">{file.path}</span>
+                <span className="file-path">
+                  {file.previous_path ? `${file.previous_path} → ${file.path}` : file.path}
+                </span>
                 {file.added > 0 && <span className="stat-added">+{file.added}</span>}
                 {file.removed > 0 && <span className="stat-removed">−{file.removed}</span>}
               </button>
@@ -69,11 +84,20 @@ export function Changes({ projectId, session }: Props) {
                 <Patch
                   text={patches.get(file.path) ?? ''}
                   status={file.status}
+                  cut={data.truncated}
                 />
               )}
             </div>
           ))}
         </div>
+      )}
+
+      {data.untracked_capped && (
+        <p className="hint">
+          There are too many new files, or too much in them, to read every time this
+          refreshes, so they are listed without their lines. Adding generated files and
+          downloads to .gitignore brings the rest back.
+        </p>
       )}
 
       {data.truncated && (
@@ -86,16 +110,39 @@ export function Changes({ projectId, session }: Props) {
   )
 }
 
-function Patch({ text, status }: { text: string; status: string }) {
-  if (status === 'untracked') {
-    return (
-      <p className="hint patch-note">
-        A new file, so there is nothing to compare it against. Open the session to read
-        it.
-      </p>
-    )
-  }
+function statusLabel(status: string): string {
+  if (status === 'untracked') return 'new'
+  if (status === 'binary') return 'bin'
+  if (status === 'renamed') return 'mv'
+  return '~'
+}
+
+/**
+ * One file's part of the patch. `cut` is whether the patch as a whole was cut
+ * short, which is then why a file can have no part in it at all.
+ */
+function Patch({ text, status, cut }: { text: string; status: string; cut: boolean }) {
   if (!text.trim()) {
+    // A new file has its lines here like any other, unless it is too large to
+    // read every time this refreshes, there were too many new files, or the
+    // patch was cut short before it.
+    if (status === 'untracked') {
+      return (
+        <p className="hint patch-note">
+          A new file whose lines are not shown here. Open the session to read it.
+        </p>
+      )
+    }
+    // Saying "no textual diff" for a file the patch never reached hid an edit
+    // behind a claim that there was none.
+    if (cut) {
+      return (
+        <p className="hint patch-note">
+          The patch was cut short before it reached this file. Open the session to read
+          it.
+        </p>
+      )
+    }
     return <p className="hint patch-note">No textual diff for this file.</p>
   }
   return (

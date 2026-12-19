@@ -147,7 +147,7 @@ other call is identical regardless of which one kicked things off, keyed by
 | `POST` | `/api/projects/{project_id}/feed/answer` | Answer the current prompt |
 | `POST` | `/api/projects/{project_id}/feed/upload` | Upload an image, get back a path to send |
 | `GET` | `/api/projects/{project_id}/sessions/{name}/summary` | Counted plain-English digest |
-| `GET` | `/api/projects/{project_id}/sessions/{name}/changes` | Branch diff, committed or not |
+| `GET` | `/api/projects/{project_id}/sessions/{name}/changes?since=` | Branch diff, committed or not, new files included. Pass the last `version` as `since` to get `unchanged: true` and nothing else when it is the same |
 | `GET` | `/api/attention` | Every question waiting on you, options parsed |
 | `POST` | `/api/projects/{project_id}/sessions/{name}/answer` | Answer a named session |
 | `GET` | `/api/search?q=` | Search every transcript you own |

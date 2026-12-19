@@ -378,8 +378,14 @@ async def run(
     """
     for attempt in range(3):
         try:
+            # errors="replace": asyncssh decodes strictly by default, and a byte
+            # that is not UTF-8 is then a protocol error that closes the whole
+            # connection, with every terminal and feed on it. Output is whatever
+            # the server says, such as a diff of a file saved as Latin-1, so a
+            # stray byte must become a replacement character, not an outage.
             result = await asyncio.wait_for(
-                conn.run(command, check=False, input=stdin), timeout=timeout
+                conn.run(command, check=False, input=stdin, errors="replace"),
+                timeout=timeout,
             )
             break
         except TimeoutError as exc:

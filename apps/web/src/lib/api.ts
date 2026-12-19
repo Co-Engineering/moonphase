@@ -1189,7 +1189,10 @@ export interface ChangedFile {
   path: string
   added: number
   removed: number
+  // 'untracked' (a file git has never seen), 'renamed', 'binary' or 'modified'.
   status: string
+  // What a renamed file used to be called.
+  previous_path: string | null
 }
 
 export interface Changes {
@@ -1200,12 +1203,20 @@ export interface Changes {
   files: ChangedFile[]
   patch: string
   truncated: boolean
+  // The new files were too many or too large to read every time, so they are
+  // listed without their lines.
+  untracked_capped: boolean
   detail: string | null
+  // Send `version` back as `since` and an unchanged worktree answers with
+  // `unchanged` and nothing else, rather than the whole patch again.
+  version: string
+  unchanged: boolean
 }
 
-export async function changes(projectId: string, session: string) {
+export async function changes(projectId: string, session: string, since?: string) {
+  const query = since ? `?since=${encodeURIComponent(since)}` : ''
   return request<Changes>(
-    `/api/projects/${projectId}/sessions/${encodeURIComponent(session)}/changes`,
+    `/api/projects/${projectId}/sessions/${encodeURIComponent(session)}/changes${query}`,
   )
 }
 

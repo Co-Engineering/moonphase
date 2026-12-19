@@ -933,8 +933,10 @@ class ChangedFileOut(BaseModel):
     path: str
     added: int = 0
     removed: int = 0
-    # 'untracked' has no diff to show but is still part of what changed.
+    # 'untracked' is a file git has never seen, 'renamed' one git matched to
+    # the file it used to be, which is `previous_path`.
     status: str = "modified"
+    previous_path: str | None = None
 
 
 class ChangesOut(BaseModel):
@@ -947,9 +949,16 @@ class ChangesOut(BaseModel):
     files: list[ChangedFileOut] = Field(default_factory=list)
     patch: str = ""
     truncated: bool = False
+    # The new files were too many or too large to read on every poll, so they
+    # are listed without their lines.
+    untracked_capped: bool = False
     # Set when the worktree is not a repository, which is a state to render
     # rather than an error to raise.
     detail: str | None = None
+    # A hash of all of the above. Sent back as `since`, it gets `unchanged`
+    # and nothing else when nothing has changed.
+    version: str = ""
+    unchanged: bool = False
 
 
 class CheckpointOut(BaseModel):

@@ -16,7 +16,12 @@ interface State<T> {
 export function useResource<T>(
   fetcher: () => Promise<T>,
   deps: unknown[] = [],
-  options: { pollMs?: number } = {},
+  options: {
+    pollMs?: number
+    // Asked each time the page is hidden: true keeps polling while it is.
+    // For a poll something acts on unseen, rather than only shows.
+    pollWhileHidden?: () => boolean
+  } = {},
 ) {
   const [state, setState] = useState<State<T>>({
     data: null,
@@ -28,6 +33,12 @@ export function useResource<T>(
   // overwriting fresher data.
   const generation = useRef(0)
   const mounted = useRef(true)
+  // The latest one, without restarting the interval each render for a new
+  // function that says the same thing.
+  const pollWhileHidden = useRef(options.pollWhileHidden)
+  useEffect(() => {
+    pollWhileHidden.current = options.pollWhileHidden
+  })
 
   const load = useCallback(
     async (quiet = false) => {
@@ -64,10 +75,38 @@ export function useResource<T>(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, deps)
 
+  // Polling stops while the page is hidden: a phone with the app in the
+  // background, or a tab nobody is looking at, was still asking every few
+  // seconds for things nobody would see, and push covers what needs saying in
+  // the meantime. Coming back asks once straight away, so what shows is not as
+  // old as the time spent away. `pollWhileHidden` is the exception, for a poll
+  // whose answer is acted on with nobody looking.
   useEffect(() => {
     if (!options.pollMs) return
-    const id = window.setInterval(() => void load(true), options.pollMs)
-    return () => window.clearInterval(id)
+    const every = options.pollMs
+    let id: number | undefined
+    const start = () => {
+      if (id === undefined) id = window.setInterval(() => void load(true), every)
+    }
+    const stop = () => {
+      if (id !== undefined) window.clearInterval(id)
+      id = undefined
+    }
+    const keepGoing = () => pollWhileHidden.current?.() ?? false
+    const onVisibility = () => {
+      if (document.hidden) {
+        if (!keepGoing()) stop()
+      } else if (id === undefined) {
+        void load(true)
+        start()
+      }
+    }
+    if (!document.hidden || keepGoing()) start()
+    document.addEventListener('visibilitychange', onVisibility)
+    return () => {
+      stop()
+      document.removeEventListener('visibilitychange', onVisibility)
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [options.pollMs, ...deps])
 
