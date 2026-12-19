@@ -313,3 +313,14 @@ def test_words_from_a_question_above_the_input_box_are_only_scrollback() -> None
     pane = _box("❯", above="⏺ It asked: Do you want to proceed?")
 
     assert not question_showing(pane, CLAUDE)
+
+
+def test_the_title_names_the_session_as_well_as_the_project() -> None:
+    """With several sessions in one project, the project alone does not say
+    which one to open. The body is unchanged."""
+    assert notification_for(
+        ActivityState.WORKING, ActivityState.AWAITING_INPUT, None, "api", None, "fix-login"
+    ) == ("api · fix-login needs you", "Claude is waiting for an answer.")
+    assert notification_for(
+        ActivityState.WORKING, ActivityState.IDLE, None, "api", None, "fix-login"
+    ) == ("api · fix-login finished", "Claude stopped working.")

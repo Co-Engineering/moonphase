@@ -711,6 +711,7 @@ def notification_for(
     detail: str | None,
     project: str,
     harness: Harness | None = None,
+    session: str | None = None,
 ) -> tuple[str, str] | None:
     """The (title, body) worth interrupting someone for, or None.
 
@@ -721,15 +722,20 @@ def notification_for(
     `harness` is the session's, so the body names the agent that is actually
     waiting (see `agent_name`); it is only asked for its name once there is
     something to say.
+
+    `session` is the session's display name. With several sessions in one
+    project, "landing-page needs you" does not say which of them to open, so
+    the title names both, the way the phone feed's header does.
     """
     if previous != ActivityState.WORKING:
         return None
 
+    where = f"{project} · {session}" if session else project
     if current is ActivityState.AWAITING_INPUT:
         return (
-            f"{project} needs you",
+            f"{where} needs you",
             detail or f"{agent_name(harness)} is waiting for an answer.",
         )
     if current is ActivityState.IDLE:
-        return (f"{project} finished", f"{agent_name(harness)} stopped working.")
+        return (f"{where} finished", f"{agent_name(harness)} stopped working.")
     return None

@@ -265,9 +265,30 @@ class PushSubscriptionIn(BaseModel):
         return v
 
 
+class PushRenewIn(PushSubscriptionIn):
+    """A subscription the browser replaced on its own, from the service worker.
+
+    The worker has no sign-in to send, so the old subscription's endpoint and
+    auth secret are the proof instead: only the browser that subscribed and
+    this server ever knew both. The new endpoint is still checked like any
+    other (see PushSubscriptionIn).
+    """
+
+    old_endpoint: str = Field(min_length=8, max_length=2048)
+    old_auth: str = Field(min_length=8, max_length=512)
+
+
+class PushStatusIn(BaseModel):
+    # This device's own subscription, or None when the browser has none. Push
+    # is per device, so "is anyone subscribed" is the wrong question: a second
+    # phone was told it was already on and could never turn itself on.
+    endpoint: str | None = Field(default=None, max_length=2048)
+
+
 class PushStatusOut(BaseModel):
     configured: bool
     public_key: str | None = None
+    # Whether the device that asked is subscribed. Never "any of yours".
     subscribed: bool = False
 
 
