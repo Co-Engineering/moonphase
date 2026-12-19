@@ -363,6 +363,8 @@ export interface WorkspaceProfile {
   antigravity_trust_folders?: boolean
   /** agy’s own settings.json keys every session starts with. */
   antigravity_settings?: Record<string, unknown>
+  /** Whether a Claude Code session cut off by a server restart is told to carry on. */
+  continue_after_restart?: boolean
   harness_connected: boolean
   harness_auth_mode: string | null
   github_connected: boolean
@@ -859,6 +861,11 @@ export const api = {
     request<WorkspaceProfile>('/api/profile/antigravity-first-run', {
       method: 'PUT',
       body: JSON.stringify(input),
+    }),
+  setContinueAfterRestart: (enabled: boolean) =>
+    request<WorkspaceProfile>('/api/profile/continue-after-restart', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
     }),
 
   startHarnessLogin: (target?: AccountTarget, harness: HarnessKind = 'claude_code') =>

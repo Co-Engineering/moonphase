@@ -62,6 +62,11 @@ class WorkspaceProfile:
     # agy's own settings.json keys, as a JSON object; None means Moonphase's
     # defaults. See Antigravity.merge_into_profile_file.
     antigravity_settings_json: str | None = None
+    # Whether the monitor, having brought a session back after a server
+    # restart, also tells an agent that was working to carry on. Off until
+    # the person turns it on: the step that was cut short may need checking
+    # rather than repeating, and that is theirs to trust the agent with.
+    continue_after_restart: bool = False
 
     # Resolved separately from the private schema.
     harness_credential: HarnessCredential | None = None
@@ -362,6 +367,7 @@ def profile_from_row(
         antigravity_accept_terms=bool(row.get("antigravity_accept_terms")),
         antigravity_trust_folders=bool(row.get("antigravity_trust_folders")),
         antigravity_settings_json=row.get("antigravity_settings_json"),
+        continue_after_restart=bool(row.get("continue_after_restart")),
         harness_credential=harness_credential,
         vcs_credential=vcs_credential,
     )

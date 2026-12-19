@@ -267,3 +267,47 @@ async def test_only_signed_in_claude_subscriptions_are_offered_for_asking() -> N
             assert offered[row["id"]]["read_at"] is None
         finally:
             await _cleanup(conn, org_id)
+
+
+async def _save_settings_screen(conn, org_id, settings: str | None) -> None:
+    await queries.upsert_profile(
+        conn, org_id, claude_settings_json=settings, claude_md=None, mcp_json=None,
+        skills={}, env_vars={}, git_user_name=None, git_user_email=None,
+    )
+
+
+@pytest.mark.asyncio
+async def test_continuing_after_a_restart_is_saved_apart_from_the_settings_screen() -> None:
+    """The monitor reads this choice through `get_profile` when it brings a
+    session back. It is off until turned on, and saving it and saving the
+    rest of the settings screen must each leave the other alone."""
+    async with service_session() as conn:
+        org_id = await _org(conn)
+        try:
+            await _save_settings_screen(conn, org_id, '{"model": "x"}')
+            assert (await queries.get_profile(conn, org_id))["continue_after_restart"] is False
+
+            await queries.set_continue_after_restart(conn, org_id, enabled=True)
+            row = await queries.get_profile(conn, org_id)
+            assert row["continue_after_restart"] is True
+            assert row["claude_settings_json"] == '{"model": "x"}'
+
+            await _save_settings_screen(conn, org_id, None)
+            assert (await queries.get_profile(conn, org_id))["continue_after_restart"] is True
+
+            await queries.set_continue_after_restart(conn, org_id, enabled=False)
+            assert (await queries.get_profile(conn, org_id))["continue_after_restart"] is False
+        finally:
+            await _cleanup(conn, org_id)
+
+
+@pytest.mark.asyncio
+async def test_continuing_after_a_restart_can_be_the_first_thing_a_person_saves() -> None:
+    """Someone who has never saved the settings screen has no profile row yet."""
+    async with service_session() as conn:
+        org_id = await _org(conn)
+        try:
+            await queries.set_continue_after_restart(conn, org_id, enabled=True)
+            assert (await queries.get_profile(conn, org_id))["continue_after_restart"] is True
+        finally:
+            await _cleanup(conn, org_id)

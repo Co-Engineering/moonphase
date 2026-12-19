@@ -201,3 +201,23 @@ Resuming is asked of the harness rather than assumed: `launch_spec(resume=...)`
 is part of the seam, and an agent that cannot resume ignores it and starts
 normally.
 
+A resumed conversation then waits. A Claude Code agent that was halfway
+through something is told to carry on only for a person who turned on
+**Continue interrupted work after a restart** (Settings → Claude Code). The
+monitor remembers which sessions were working when they went missing, starts
+them with `--continue`, and once two sweeps in a row find Claude Code's input
+box showing, empty, under the same conversation, types one message asking it
+to carry on and to check first that the step the restart cut off did not
+already take effect. Typing any sooner would land on whatever Claude Code
+shows while it starts, and a step repeated blindly can push or migrate twice.
+
+Every sign that a person is around gives the message up rather than delaying
+it, because a "carry on" arriving after their own instruction would contradict
+it: a question on screen, anything typed in the box, the conversation moving
+on, or the person restarting or resuming the session themselves (which moves
+the session's `started_at`; the monitor's own resume does not). So does age: a
+session last seen working more than half an hour earlier, or one in a project
+the monitor had to record as stopped, which comes back only when someone
+presses Start. See
+[After a server restart](../guides/configuring-claude.md#after-a-server-restart).
+

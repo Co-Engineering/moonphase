@@ -105,6 +105,55 @@ def _input_box_showing(pane: str) -> bool:
     return sum(1 for line in tail if _RULE_LINE.fullmatch(line)) >= 2
 
 
+# The prompt glyph at the start of the input line. Older Claude Code releases
+# drew ">" where newer ones draw "❯".
+_PROMPT_GLYPH = re.compile(r"^\s*[❯>]\s?")
+
+
+@dataclass(frozen=True)
+class InputBox:
+    """The harness's input box at the bottom of the pane, and what is above it."""
+
+    # Everything over the box: the conversation as the screen shows it.
+    above: str
+    # What is in the box, without the prompt glyph. Empty when nothing is.
+    typed: str
+
+
+def input_box(pane: str) -> InputBox | None:
+    """The input box, when it is what the bottom of the pane shows.
+
+    None while anything else has the screen. Permission prompts, pickers and
+    first-run screens each take the bottom in place of the box until they are
+    answered, and text typed while one shows would go to that instead.
+    """
+    lines = pane.rstrip().splitlines()
+    tail = [index for index, line in enumerate(lines) if line.strip()][-6:]
+    rules = [index for index in tail if _RULE_LINE.fullmatch(lines[index])]
+    if len(rules) < 2:
+        return None
+    top, bottom = rules[-2], rules[-1]
+    inside = [line for line in lines[top + 1 : bottom] if line.strip()]
+    if inside:
+        inside[0] = _PROMPT_GLYPH.sub("", inside[0], count=1)
+    return InputBox(
+        above="\n".join(lines[:top]),
+        typed="\n".join(inside).strip(),
+    )
+
+
+def question_showing(pane: str, signals: ActivitySignals) -> bool:
+    """Whether a question for a person has the screen in place of the input box.
+
+    Read at any moment, not only once the pane is still the way `classify`
+    reads it: this is for knowing that someone will have to be there, not for
+    a label, so a question gone by the next look still counts.
+    """
+    if _input_box_showing(pane):
+        return False
+    return bool(_match(pane, signals.prompt_patterns) or _arrow_match(pane, signals))
+
+
 def _arrow_match(pane: str, signals: ActivitySignals) -> str | None:
     if not signals.arrow_key_patterns or _input_box_showing(pane):
         return None
