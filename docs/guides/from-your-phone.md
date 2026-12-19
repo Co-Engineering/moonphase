@@ -147,6 +147,34 @@ computer does not find yours. A session shared with you to watch never shows a d
   a request Claude goes to work on, like `/goal fix the failing tests`. One that changes a
   setting (`/model opus`) or compacts the conversation does not, and neither do notes.
 
+## Stop the agent
+
+While your agent is working, a **Stop** button sits next to **Send**. It does what
+pressing Esc in the terminal does: Claude Code or Antigravity stops what it is doing
+and waits for your next message. It says **Stopping…** until Moonphase sees the
+terminal go still, and then goes. It comes back when the agent starts working again.
+If the agent is still going ten seconds later, you can press it again.
+
+Stop is only there when Esc would really stop something:
+
+- **Not while a question is showing.** Esc there is an answer ("No"), so answer the
+  question instead.
+- **Not once the agent has finished.** Stop shows only while the terminal is changing,
+  and goes a few seconds after it stops. Moonphase also checks that the terminal is
+  still changing right before it presses anything, so a turn that ends as you tap is
+  left alone.
+- **Once every few seconds.** Two presses of Esc close together on an idle Claude Code
+  open its rewind menu, so a second Stop is refused while the first is on its way, and
+  for three seconds after it.
+- **Only on your own sessions**, like everything else that types into one.
+- **Not for OpenCode or Pydantic AI.** Moonphase does not know which key stops them,
+  so it shows no button. Open the terminal to stop those.
+
+When the feed says **Not live** and checks for updates every few seconds instead, it
+cannot see the terminal change, so Stop follows the session's status. That can show
+it for up to a minute after the agent finishes; pressing it then does nothing but
+say there is nothing to stop.
+
 ## Send a photo
 
 The **+** button next to the message box opens your photo library or camera. Pick or take

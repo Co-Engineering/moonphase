@@ -127,7 +127,14 @@ The feed's first frame is a `page` of history. When that page carries
 `"heartbeat": true`, the client may send `{"type": "ping"}` and gets
 `{"type": "pong"}` back. Servers from before the heartbeat leave the flag out and
 end the feed on anything the client sends, so a client should only ping once it
-has seen the flag.
+has seen the flag. The page also carries `can_interrupt`: whether the session's
+harness has a key that stops it (see `feed/interrupt` below).
+
+After the page, a `prompt` frame comes whenever the question on screen or the
+agent's state changes: `{"type": "prompt", "prompt": …, "activity": …,
+"pane_changed": …}`. `pane_changed` is false when only the state moved (an agent
+that finished, judged idle once its screen has stayed still). Servers from before
+this field sent a frame only when the screen changed.
 
 ## MCP server OAuth
 
@@ -152,6 +159,7 @@ other call is identical regardless of which one kicked things off, keyed by
 | ------ | ---- | ------- |
 | `GET` | `/api/projects/{project_id}/feed` | Paged transcript |
 | `POST` | `/api/projects/{project_id}/feed/answer` | Answer the current prompt |
+| `POST` | `/api/projects/{project_id}/feed/interrupt` | Stop your agent mid-turn (Esc). Answers `stopped`: whether the terminal went still after. 409 while it asks something or is not working, 429 while another is on its way or within 3 s of the last |
 | `POST` | `/api/projects/{project_id}/feed/upload` | Upload an image, get back a path to send |
 | `GET` | `/api/projects/{project_id}/sessions/{name}/summary` | Counted plain-English digest |
 | `GET` | `/api/projects/{project_id}/sessions/{name}/changes?since=` | Branch diff, committed or not, new files included. Pass the last `version` as `since` to get `unchanged: true` and nothing else when it is the same |

@@ -146,6 +146,35 @@ describe('keeping the socket', () => {
     stop()
   })
 
+  it('says at once when this browser cannot make a socket at all, and keeps trying', async () => {
+    // A browser with no WebSocket, or one that refuses the address outright,
+    // fails the same way every time. The Feed polls from the first such
+    // failure, as it did before the socket learnt to keep trying, rather than
+    // showing nothing until three tries have failed.
+    vi.stubGlobal(
+      'WebSocket',
+      class {
+        constructor() {
+          throw new Error('WebSocket is not available here')
+        }
+      },
+    )
+    const h = handlers()
+    const unavailable = vi.fn()
+    const stop = keepFeedSocket(url, { ...h, onUnavailable: unavailable })
+    try {
+      await vi.advanceTimersByTimeAsync(0)
+      expect(unavailable).toHaveBeenCalledTimes(1)
+      expect(h.downs).toEqual([1])
+
+      await vi.advanceTimersByTimeAsync(RECONNECT_MAX_DELAY_MS)
+      expect(h.downs.length).toBeGreaterThan(1)
+      expect(unavailable).toHaveBeenCalledTimes(h.downs.length)
+    } finally {
+      stop()
+    }
+  })
+
   it('is live only once the server has sent its first page', async () => {
     const h = handlers()
     const stop = keepFeedSocket(url, h)

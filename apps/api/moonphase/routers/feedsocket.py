@@ -286,6 +286,10 @@ async def _stream_prompt(
         # pane the user is looking at, not the monitor's last sweep.
         state = str(watch.observe(pane, prompt_showing=parsed is not None))
         if (digest, state) != last:
+            # The Feed's Stop button reads a frame as the screen moving.
+            # Servers before this one sent a frame only when it had, so a
+            # frame that is only a new judgement of the same screen says so.
+            pane_changed = last is None or digest != last[0]
             last = (digest, state)
             await _send(
                 websocket,
@@ -293,6 +297,7 @@ async def _stream_prompt(
                     "type": "prompt",
                     "prompt": parsed.to_dict() if parsed else None,
                     "activity": state,
+                    "pane_changed": pane_changed,
                 },
             )
         await asyncio.sleep(PANE_INTERVAL_SECONDS)
@@ -386,6 +391,8 @@ async def project_feed(
             # desktop app carries its own copy of the web app, so a newer
             # client can be talking to one of those.
             "heartbeat": True,
+            # Whether the feed may offer a Stop: see `feed.interrupt`.
+            "can_interrupt": bool(harness.interrupt_keys()),
         },
     )
 

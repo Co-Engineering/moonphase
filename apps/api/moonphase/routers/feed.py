@@ -14,6 +14,7 @@ the desktop down to phone width. A reader that never attaches cannot.
 from __future__ import annotations
 
 import logging
+import time
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
@@ -23,8 +24,8 @@ from .. import harness as harness_registry
 from .. import transcript as transcript_reader
 from ..auth import Principal, current_principal
 from ..db import user_session
-from ..runtime import CAN_OBSERVE, NotFound
-from ..schemas import AnswerIn, FeedOut, PromptOut, TranscriptEventOut, UploadOut
+from ..runtime import CAN_OBSERVE, Forbidden, NotFound
+from ..schemas import AnswerIn, FeedOut, InterruptOut, PromptOut, TranscriptEventOut, UploadOut
 from ..ssh import SSHError
 
 log = logging.getLogger(__name__)
@@ -112,6 +113,7 @@ async def get_feed(
         prompt=PromptOut.model_validate(parsed.to_dict())
         if parsed
         else None,
+        can_interrupt=bool(harness.interrupt_keys()),
     )
 
 
@@ -167,6 +169,101 @@ async def answer(
         raise HTTPException(status_code=409, detail=str(exc)) from exc
     except SSHError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+# One Stop per session every few seconds, however many taps, tabs or devices
+# ask for one. A second Escape close behind the first is a different key: on
+# an idle Claude Code a double Escape opens its rewind menu.
+INTERRUPT_INTERVAL_SECONDS = 3.0
+# When each session was last sent a Stop, by `time.monotonic()`. In memory,
+# because the API is one process (see ratelimit.py); one small entry per
+# session ever stopped.
+_interrupted_at: dict[tuple[UUID, str], float] = {}
+# Sessions a Stop is on its way to right now. Held from the first look at the
+# pane until the key has gone, which over a slow or reconnecting SSH link can
+# take longer than the interval itself: the interval is counted from the key,
+# so without this a second Stop arriving meanwhile would find no recent one
+# to wait for, and the two Escapes could land back to back.
+_interrupting: set[tuple[UUID, str]] = set()
+
+
+@router.post("/{project_id}/feed/interrupt", response_model=InterruptOut)
+async def interrupt(
+    project_id: UUID,
+    session: str | None = None,
+    principal: Principal = Depends(current_principal),
+) -> InterruptOut:
+    """Stop the agent mid-turn, as Esc in the terminal would.
+
+    Only the session's owner may: the agent runs on their account, and
+    stopping it is as much input as typing into it. Refused with 409 while a
+    question is showing (Esc there is an answer: "No"), while the agent is not
+    working, and for a harness whose interrupt key Moonphase does not know;
+    with 429 while another Stop to this session is on its way, and within a
+    few seconds of the last one sent. See `activity.send_interrupt` for how
+    "working" is judged, and for what `stopped` in the answer means.
+    """
+    session_name = sessions.sanitise_name(session or sessions.DEFAULT_SESSION)
+
+    try:
+        ctx = await runtime.load_project_context(principal.claims, project_id)
+        _space, row = await runtime.load_session_space(
+            principal.claims, project_id, session_name
+        )
+    except NotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if not row.get("is_mine"):
+        raise Forbidden(
+            "This session belongs to someone else. You can watch it, but only "
+            "they can stop it."
+        )
+
+    harness = harness_registry.get(str(row.get("harness") or ctx.harness))
+    if not harness.interrupt_keys():
+        raise HTTPException(
+            status_code=409,
+            detail=f"Moonphase does not know how to stop {harness.display_name} from "
+            "here. Use the terminal.",
+        )
+
+    key = (project_id, session_name)
+    last = _interrupted_at.get(key)
+    wait = 0.0
+    if key in _interrupting:
+        wait = INTERRUPT_INTERVAL_SECONDS
+    elif last is not None:
+        wait = INTERRUPT_INTERVAL_SECONDS - (time.monotonic() - last)
+    if wait > 0:
+        raise HTTPException(
+            status_code=429,
+            detail=f"{harness.display_name} was sent a Stop a moment ago. "
+            "Give it a few seconds to take effect.",
+            headers={"Retry-After": str(int(wait) + 1)},
+        )
+    # Claimed before anything is awaited, so two taps arriving together
+    # cannot both pass the checks above and land as a double Escape.
+    _interrupting.add(key)
+    # Until it is known that nothing was pressed, an Escape may have gone.
+    pressed = True
+    try:
+        conn_ssh = await ssh.pool.get(ctx.target)
+        stopped = await activity.send_interrupt(
+            conn_ssh, ctx.container, harness, session=session_name
+        )
+    except activity.CannotInterrupt as exc:
+        # Nothing was pressed, so nothing should hold the next Stop up.
+        pressed = False
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    except SSHError as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    finally:
+        _interrupting.discard(key)
+        if pressed:
+            # Counted from the end, after the key went, not from when it was
+            # asked for; and from now when an error left it unknown whether
+            # it went at all.
+            _interrupted_at[key] = time.monotonic()
+    return InterruptOut(stopped=stopped)
 
 
 @router.post("/{project_id}/feed/upload", response_model=UploadOut)

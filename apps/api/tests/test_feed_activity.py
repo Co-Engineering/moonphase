@@ -218,6 +218,9 @@ async def test_the_stream_reports_idle_when_the_pane_goes_still(
 
     assert [m["activity"] for m in socket.sent] == ["working", "idle"]
     assert all(m["type"] == "prompt" and m["prompt"] is None for m in socket.sent)
+    # The Feed's Stop button takes a frame for the screen moving unless told
+    # otherwise, and this screen never moved after the first look.
+    assert [m["pane_changed"] for m in socket.sent] == [True, False]
 
 
 async def test_the_stream_opens_with_the_state_the_monitor_left_it_in(
@@ -246,7 +249,9 @@ async def test_the_stream_opens_with_the_state_the_monitor_left_it_in(
         with pytest.raises(asyncio.CancelledError):
             await stream
 
-    assert socket.sent == [{"type": "prompt", "prompt": None, "activity": "idle"}]
+    assert socket.sent == [
+        {"type": "prompt", "prompt": None, "activity": "idle", "pane_changed": True}
+    ]
 
 
 async def test_the_stream_reports_a_question_as_awaiting_input(

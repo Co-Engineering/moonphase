@@ -72,6 +72,10 @@ export interface FeedSocketHandlers {
   /** The server refused the socket on purpose. Trying again would get the
    *  same answer, so nothing more is tried. */
   onRefused: (code: number) => void
+  /** This browser could not even make a socket — no WebSocket here, or one
+   *  blocked outright. Retrying goes on, but nothing comes of it soon, so
+   *  the feed should poll from now rather than after the usual few failures. */
+  onUnavailable?: () => void
 }
 
 /**
@@ -196,6 +200,7 @@ export function keepFeedSocket(
     try {
       next = new WebSocket(address)
     } catch {
+      handlers.onUnavailable?.()
       failed()
       return
     }
