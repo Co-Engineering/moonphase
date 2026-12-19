@@ -41,6 +41,7 @@ import { alertsFor, withLastKnown } from './lib/sessionActivity'
 import {
   closeSessionNotification,
   closeStaleNotifications,
+  mayNotifyFromPage,
   notifySession,
   pageNotificationsAllowed,
   titleWithCount,
@@ -331,13 +332,14 @@ export function Shell({ email }: { email: string }) {
   // Every session, in one query and without touching a server. Listing what
   // exists must not cost a connection to a machine that may be asleep.
   //
-  // With the sound alert on, this keeps polling while the window is hidden:
-  // the alert below is driven by it, and it matters most when this window is
-  // out of sight, such as in the desktop app, which has no push, with a
-  // session popped out into its own window and this one minimised.
+  // With the sound alert or the page's own notifications on, this keeps
+  // polling while the window is hidden: both are driven by it, and they
+  // matter most when this window is out of sight, such as in the desktop app,
+  // which has no push, with a session popped out into its own window and this
+  // one minimised.
   const sessions = useResource(() => api.allSessions(), [], {
     pollMs: 10000,
-    pollWhileHidden: () => readSoundAlertPreference().enabled,
+    pollWhileHidden: () => readSoundAlertPreference().enabled || mayNotifyFromPage(),
   })
   // Per harness: an Antigravity project or session gets Antigravity accounts,
   // never Claude's, which the backend would refuse for it.

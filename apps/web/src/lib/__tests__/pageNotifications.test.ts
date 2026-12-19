@@ -142,6 +142,41 @@ describe('pageNotificationsAllowed', () => {
   })
 })
 
+/**
+ * The session list stops polling while the page is hidden unless something
+ * acts on it unseen, and these notifications are for exactly that time.
+ */
+describe('mayNotifyFromPage', () => {
+  it('keeps the desktop app polling while minimised', async () => {
+    win.moonphase = { desktop: true, platform: 'darwin' }
+    FakeNotification.permission = 'default'
+    const { mayNotifyFromPage } = await load()
+    expect(mayNotifyFromPage()).toBe(true)
+  })
+
+  it('lets a browser stop, unless it was switched on and allowed', async () => {
+    const first = await load()
+    expect(first.mayNotifyFromPage()).toBe(false)
+
+    window.localStorage.setItem('moonphase.pageNotifications', 'on')
+    FakeNotification.permission = 'default'
+    expect((await load()).mayNotifyFromPage()).toBe(false)
+
+    FakeNotification.permission = 'granted'
+    expect((await load()).mayNotifyFromPage()).toBe(true)
+  })
+
+  it('lets it stop once switched off or refused', async () => {
+    win.moonphase = { desktop: true, platform: 'linux' }
+    FakeNotification.permission = 'denied'
+    expect((await load()).mayNotifyFromPage()).toBe(false)
+
+    FakeNotification.permission = 'granted'
+    window.localStorage.setItem('moonphase.pageNotifications', 'off')
+    expect((await load()).mayNotifyFromPage()).toBe(false)
+  })
+})
+
 describe('notifySession', () => {
   it('says which project and session, under the session’s tag', async () => {
     const { notifySession } = await load()

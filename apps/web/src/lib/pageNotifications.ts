@@ -78,6 +78,22 @@ export async function hasOwnPushSubscription(): Promise<boolean> {
   }
 }
 
+/**
+ * Whether this page might put up a notification, answered at once: for the
+ * session list, which stops polling while the page is hidden unless something
+ * acts on it unseen. These notifications are for exactly that time, so the
+ * desktop app minimised went quiet when the poll stopped. Errs towards yes
+ * (it does not ask whether push reaches this browser), which costs a poll.
+ * Browsers keep the pause, since they need switching on first.
+ */
+export function mayNotifyFromPage(): boolean {
+  if (typeof Notification === 'undefined') return false
+  if (!readPageNotificationPreference()) return false
+  if (Notification.permission === 'denied') return false
+  // A browser never asks from a poll, so "default" there means not yet.
+  return Notification.permission === 'granted' || isDesktop()
+}
+
 /** Asked at the moment there is something to say, so a change in Settings or
  *  in the browser's permission applies straight away. */
 export async function pageNotificationsAllowed(): Promise<boolean> {

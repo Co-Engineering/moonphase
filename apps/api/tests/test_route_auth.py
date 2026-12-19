@@ -62,6 +62,13 @@ PUBLIC_ROUTES: dict[str, str] = {
         "says only whether GitHub's device flow is configured. Nothing calls it before "
         "sign-in, so it could ask for a principal; that would be a behaviour change"
     ),
+    "POST /api/notifications/renew": (
+        "called by the service worker when the browser replaces a push subscription, "
+        "and a worker cannot read the page's sign-in. The old endpoint with its auth "
+        "secret is the proof instead: 16 random bytes only that browser and this server "
+        "hold (the push service never sees them), compared in constant time, one 404 "
+        "for every miss, and the renewed subscription stays with whoever owned the old"
+    ),
     "GET /openapi.json": _SCHEMA,
     "GET /docs": _SCHEMA,
     "GET /docs/oauth2-redirect": _SCHEMA,
