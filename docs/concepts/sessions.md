@@ -115,19 +115,33 @@ pushed and land in a pull request nobody chose to make. Open a session with the
 same name again and they come back as uncommitted changes, and the app says so.
 If the branch has moved on so far that they no longer apply cleanly, they are
 left out rather than half-applied, kept as `refs/moonphase/kept/<session>/<id>`,
-and the app gives that name; `git diff <ref>^ <ref> | git apply` in the
-session's terminal brings them in by hand. Files `.gitignore` covers — `.env`,
-`node_modules`, build output — are not kept, and the close confirmation says
-so along with how many files it will keep.
+and the app gives that name;
+`git diff-tree -p --binary --full-index <ref>^ <ref> | git apply --3way` in the
+session's terminal brings them in by hand, with conflict markers where the
+branch changed the same lines. The same happens when the session's branch was
+deleted in between (after its pull request merged, say): the new session starts
+on a new branch, the old snapshot is set aside rather than ever put back on it,
+and the app says where. Files `.gitignore` covers — `.env`, `node_modules`,
+build output — are not kept, and the close confirmation says so along with how
+many files it will keep.
+
+A git repository inside the checkout — something the agent cloned into it, or a
+submodule with changes — is not kept either: git records only which commit it
+is on, not its files. The confirmation names it instead of counting it as kept,
+and closing asks before deleting it; **Close anyway** keeps everything else.
 
 All of `/workspace/.git` is shared by every session's checkout, so a snapshot
 over 50 MB — a dataset or build directory nobody ignored, usually — is not
 taken unasked: the app says how much there is and asks whether to close anyway,
 which deletes it. Closing is refused the same way if git cannot save the work
-at all. A server that cannot be reached at the time still lets the session go,
-touching nothing on disk; the folder it leaves is a leftover, and cleaning up
-leftovers snapshots each checkout the same way first, keeping (and listing) any
-folder whose work it could not save until you choose **Delete anyway**.
+at all, such as a file or directory it cannot read because the agent created
+it with `sudo`. All of this is checked before the agent is stopped, so a
+refusal leaves the session running as it was. A server that cannot be reached
+at the time, or a project that is stopped, still lets the session go, touching
+nothing on disk (the confirmation says so); the folder it leaves is a leftover,
+and cleaning up leftovers starts the container and snapshots each checkout the
+same way first, keeping (and listing) any folder whose work it could not save
+until you choose **Delete anyway**.
 
 A new session starts from origin's current tip of the branch you picked — or,
 with none picked, of the branch `/workspace` is on — fetched at that moment.

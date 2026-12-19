@@ -1281,6 +1281,12 @@ class UncommittedOut(BaseModel):
     # Above this, a closing session's work is too big for a hidden snapshot.
     limit_bytes: int
     too_big: bool
+    # Git repositories of their own inside the checkout, counted in `files`. A
+    # snapshot cannot keep what is in them, so closing asks before deleting.
+    nested: list[str] = Field(default_factory=list)
+    # The project's container is not running, so closing touches nothing on
+    # disk and nothing was counted: the folder stays, as a leftover.
+    stopped: bool = False
 
 
 class LiveWindowOut(BaseModel):

@@ -181,6 +181,13 @@ export interface Uncommitted {
   /** Above this, closing cannot keep it in a hidden snapshot. */
   limit_bytes: number
   too_big: boolean
+  /**
+   * Git repositories of their own inside the checkout, counted in `files`. A
+   * snapshot cannot keep what is in them, so closing asks before deleting.
+   */
+  nested?: string[]
+  /** The project is stopped: closing touches nothing on disk, and nothing was counted. */
+  stopped?: boolean
 }
 
 export interface ServerResources {

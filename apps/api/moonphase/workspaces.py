@@ -281,12 +281,20 @@ reused() {
 # session's own branch, which is what the snapshot was taken on top of. One that
 # no longer applies cleanly is set aside under a name of its own rather than
 # half-applied, and the note says where.
+#
+# Plumbing on purpose. Porcelain `git diff` runs the person's textconv drivers
+# (sops, git-crypt, exiftool), external diff, colours and prefix settings, so
+# `git apply` would write the converted text in place of the file, or get no
+# patch at all, and the only faithful copy would be dropped with the ref.
+# `--whitespace=nowarn` likewise overrides an `apply.whitespace=fix` that would
+# quietly "fix" the files on the way back.
 put_back_closed_work() {
   [ -n "$CLOSED_REF" ] || return 0
   SNAP=$(git rev-parse --verify -q "$CLOSED_REF^{commit}") || return 0
-  if git diff --quiet "$SNAP^" "$SNAP" 2>/dev/null; then
+  if git diff-tree --quiet "$SNAP^" "$SNAP" 2>/dev/null; then
     git update-ref -d "$CLOSED_REF" "$SNAP"
-  elif git -C "$WORKDIR" diff --binary "$SNAP^" "$SNAP" | git -C "$WORKDIR" apply 2>/dev/null; then
+  elif git diff-tree -p --binary --full-index "$SNAP^" "$SNAP" \
+      | git -C "$WORKDIR" apply --whitespace=nowarn 2>/dev/null; then
     git update-ref -d "$CLOSED_REF" "$SNAP"
     note "The changes it had not committed when it was closed are back, still uncommitted."
   else
@@ -296,6 +304,19 @@ put_back_closed_work() {
     note "The changes it had not committed when it was closed no longer apply to $BRANCH," \
       "so they were left out. Git still has them, as $ASIDE."
   fi
+}
+# A snapshot still waiting when the branch is made anew was taken on top of a
+# branch that is gone, so it does not belong on this one. Left where it is, the
+# next session to reopen this branch would get it back as though it were its
+# own work, so it is set aside now and the note says where.
+set_aside_closed_work() {
+  [ -n "$CLOSED_REF" ] || return 0
+  SNAP=$(git rev-parse --verify -q "$CLOSED_REF^{commit}") || return 0
+  ASIDE="$ASIDE_PREFIX$(printf '%.12s' "$SNAP")"
+  git update-ref "$ASIDE" "$SNAP"
+  git update-ref -d "$CLOSED_REF" "$SNAP"
+  note "An earlier session of this name was closed with changes it had not committed," \
+    "but its branch is gone, so they were not put back. Git still has them, as $ASIDE."
 }
 
 mkdir -p "$(dirname "$WORKDIR")"
@@ -433,6 +454,7 @@ git worktree add --no-track -b "$BRANCH" "$WORKDIR" "$BASE_SHA"
 # keyed by branch, so the agent switching branches inside it keeps it.
 printf '%s\n%s\n' "$START" "$BASE_SHA" \
   > "$(git -C "$WORKDIR" rev-parse --absolute-git-dir)/moonphase-base"
+set_aside_closed_work
 printf 'MOONPHASE_BASE=%s\n' "$START"
 """
 
@@ -685,19 +707,38 @@ class Uncommitted(NamedTuple):
     files: int
     # Their size on disk, which is what a snapshot would have to store.
     bytes: int
+    # Git repositories of their own among `files`: something cloned into the
+    # checkout, or a submodule with changes. Git records only which commit one
+    # is on, so a snapshot cannot keep what is in it.
+    nested: tuple[str, ...] = ()
 
 
 class Preserved(NamedTuple):
     files: int
     bytes: int
-    # The snapshot's SHA. None when there was nothing to keep, or too much.
+    # The snapshot's SHA. None when there was nothing to keep, too much, or
+    # nested repositories the caller did not say to leave out.
     snapshot: str | None
     # Over the cap, so nothing was saved and nothing should be deleted unasked.
     too_big: bool
+    # As in `Uncommitted`. Unless the caller said to leave them out, nothing
+    # was saved because of them, and nothing should be deleted unasked either.
+    nested: tuple[str, ...] = ()
 
 
 class SnapshotFailed(Exception):
     """Uncommitted work could not be saved, so it must not be deleted yet."""
+
+
+def _what_git_said(result: ssh.CommandResult) -> str:
+    """The reason for a `SnapshotFailed`, short enough for the close dialog.
+
+    Each line once: `git status` and then `git add` print the same warning
+    about a directory neither can open.
+    """
+    said = (result.stderr or result.stdout).splitlines()
+    lines = dict.fromkeys(line.strip() for line in said if line.strip())
+    return "\n".join(lines)[:300] or "git failed"
 
 
 def describe_uncommitted(files: int, size: int) -> str:
@@ -709,14 +750,35 @@ def describe_uncommitted(files: int, size: int) -> str:
 # checkout, so there is nothing git could keep; one that has it but where git
 # fails is an error, never "nothing to keep" — that is how a checkout git
 # refuses to read (owned by root after a `sudo`, say) would be deleted unsaved.
+#
+# Porcelain v2 is what says which entries are git repositories of their own:
+# an untracked one is the only directory `-uall` still lists as a directory,
+# and a submodule's entry is marked S. With -z every path arrives exactly as it
+# is, spaces and all, which is why it goes through a file: a variable cannot
+# hold the NULs, and a pipe would hide git failing.
 _MEASURE = r"""
 cd "$WORKDIR" 2>/dev/null || exit 0
 [ -e .git ] || exit 0
-STATUS=$(git status --porcelain -uall)
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+git status --porcelain=v2 -uall -z > "$WORK/status"
+# The path of a status entry: what follows its first $1 fields.
+path_after() { P=$2; for ((i = 0; i < $1; i++)); do P=${P#* }; done; printf '%s' "$P"; }
 FILES=0
+NESTED=()
+while IFS= read -r -d '' ENTRY; do
+  FILES=$((FILES + 1))
+  case "$ENTRY" in
+    "? "*/) P=${ENTRY#? }; NESTED+=("${P%/}") ;;
+    "1 "??" S"*) NESTED+=("$(path_after 8 "$ENTRY")") ;;
+    "2 "??" S"*) NESTED+=("$(path_after 9 "$ENTRY")") ;;
+    "u "??" S"*) NESTED+=("$(path_after 10 "$ENTRY")") ;;
+  esac
+  # A rename's old path follows as an entry of its own; it is the same change.
+  case "$ENTRY" in "2 "*) IFS= read -r -d '' _ || true ;; esac
+done < "$WORK/status"
 BYTES=0
-if [ -n "$STATUS" ]; then
-  FILES=$(printf '%s\n' "$STATUS" | wc -l | tr -d ' ')
+if [ "$FILES" -gt 0 ]; then
   # Every changed or new file git can see, at its size on disk. Deleted files
   # cost nothing, and `stat` skips them.
   BYTES=$({ git ls-files -z --others --exclude-standard
@@ -725,28 +787,46 @@ if [ -n "$STATUS" ]; then
     | awk '{ s += $1 } END { printf "%.0f\n", s }')
 fi
 printf 'MOONPHASE_FILES=%s\nMOONPHASE_BYTES=%s\n' "$FILES" "$BYTES"
+for P in "${NESTED[@]}"; do printf 'MOONPHASE_NESTED=%s\n' "$P"; done
 """
 
 _PRESERVE = r"""
+# Whatever still waits under this name is an earlier session's, never put back:
+# the branch it was taken on was gone when this one started, say. It is moved
+# aside before anything else, whatever this close keeps, so that a later session
+# never gets it back as though it were this one's work.
+if [ -z "$CHECK_ONLY" ] && OLD=$(git rev-parse --verify -q "$CLOSED_REF"); then
+  git update-ref "$ASIDE_PREFIX$(printf '%.12s' "$OLD")" "$OLD"
+  git update-ref -d "$CLOSED_REF" "$OLD"
+fi
 [ "$FILES" -gt 0 ] || exit 0
 if [ -n "$MAX_BYTES" ] && [ "$BYTES" -gt "$MAX_BYTES" ]; then
   echo "MOONPHASE_TOO_BIG=1"
   exit 0
 fi
+# A repository inside the checkout would go in as a pointer to its commit, not
+# its files, and the snapshot would claim to have kept work it has not. So
+# nothing is saved until the caller has asked, and then they are left out.
+[ "${#NESTED[@]}" -eq 0 ] || [ -n "$SKIP_NESTED" ] || exit 0
+LEAVE_OUT=()
+for P in "${NESTED[@]}"; do LEAVE_OUT+=(":(exclude,literal)$P"); done
 # The same capture as `snapshot_worktree`: a throwaway copy of the index, so
 # the checkout's own index, HEAD and files are never touched by this.
 HEAD=$(git rev-parse --verify HEAD)
-SCRATCH_INDEX=$(mktemp)
-trap 'rm -f "$SCRATCH_INDEX"' EXIT
-cp "$(git rev-parse --git-path index)" "$SCRATCH_INDEX"
-GIT_INDEX_FILE="$SCRATCH_INDEX" git add -A
-TREE=$(GIT_INDEX_FILE="$SCRATCH_INDEX" git write-tree)
+cp "$(git rev-parse --git-path index)" "$WORK/index"
+# A directory git cannot open is only a warning, and it is left out. Saving the
+# rest would promise files the snapshot never saw, then delete them with the
+# folder; agents have sudo, so a root-owned directory is not far-fetched.
+ADDED=$(LC_ALL=C GIT_INDEX_FILE="$WORK/index" git add -A -- . "${LEAVE_OUT[@]}" 2>&1 >/dev/null) \
+  || { printf '%s\n' "$ADDED" >&2; exit 1; }
+if printf '%s\n' "$ADDED" | grep -F 'could not open directory' >&2; then
+  exit 1
+fi
+TREE=$(GIT_INDEX_FILE="$WORK/index" git write-tree)
+# Everything that could fail has now been tried; a check stops short of the ref.
+[ -z "$CHECK_ONLY" ] || exit 0
 SNAP=$(git -c user.name="$AUTHOR_NAME" -c user.email="$AUTHOR_EMAIL" \
   commit-tree "$TREE" -p "$HEAD" -m "Moonphase: uncommitted work of $SESSION when it was closed")
-# A snapshot still waiting under this name is moved aside, never overwritten.
-if OLD=$(git rev-parse --verify -q "$CLOSED_REF"); then
-  git update-ref "$ASIDE_PREFIX$(printf '%.12s' "$OLD")" "$OLD"
-fi
 git update-ref -m "Moonphase: $SESSION closed" "$CLOSED_REF" "$SNAP"
 printf 'MOONPHASE_SNAPSHOT=%s\n' "$SNAP"
 """
@@ -763,6 +843,8 @@ def preserve_script(
     author_name: str,
     author_email: str,
     max_bytes: int | None,
+    check_only: bool = False,
+    skip_nested: bool = False,
 ) -> str:
     """The shell script behind `preserve_worktree`, on its own so it can be run
     against a real repository without a container."""
@@ -774,21 +856,29 @@ def preserve_script(
         AUTHOR_NAME=author_name,
         AUTHOR_EMAIL=author_email,
         MAX_BYTES="" if max_bytes is None else str(max_bytes),
+        CHECK_ONLY="1" if check_only else "",
+        SKIP_NESTED="1" if skip_nested else "",
     )
     return "set -e\n" + header + _MEASURE + _PRESERVE
 
 
 def read_preserve_output(stdout: str) -> Preserved:
     values: dict[str, str] = {}
+    nested: list[str] = []
     for line in stdout.splitlines():
         key, sep, value = line.partition("=")
-        if sep and key.startswith("MOONPHASE_"):
+        if not sep or not key.startswith("MOONPHASE_"):
+            continue
+        if key == "MOONPHASE_NESTED":
+            nested.append(value)
+        else:
             values[key] = value.strip()
     return Preserved(
         files=int(values.get("MOONPHASE_FILES") or 0),
         bytes=int(values.get("MOONPHASE_BYTES") or 0),
         snapshot=values.get("MOONPHASE_SNAPSHOT") or None,
         too_big="MOONPHASE_TOO_BIG" in values,
+        nested=tuple(nested),
     )
 
 
@@ -802,9 +892,9 @@ async def uncommitted(
     """
     result = await _run(conn, container, uncommitted_script(workdir_for(session)), timeout=60)
     if not result.ok:
-        raise SnapshotFailed((result.stderr or result.stdout).strip()[:300] or "git failed")
+        raise SnapshotFailed(_what_git_said(result))
     found = read_preserve_output(result.stdout)
-    return Uncommitted(found.files, found.bytes)
+    return Uncommitted(found.files, found.bytes, found.nested)
 
 
 async def preserve_worktree(
@@ -815,6 +905,8 @@ async def preserve_worktree(
     author_name: str,
     author_email: str,
     max_bytes: int | None = CLOSE_SNAPSHOT_MAX_BYTES,
+    check_only: bool = False,
+    skip_nested: bool = False,
 ) -> Preserved:
     """Keep what `session`'s checkout has not committed, before it is deleted.
 
@@ -826,9 +918,15 @@ async def preserve_worktree(
     Ignored files are not kept. `.env`, `node_modules` and build output are
     exactly what .gitignore is for, and the person is told before closing.
 
-    Over `max_bytes`, nothing is saved and `too_big` says so; the caller
+    Over `max_bytes`, nothing is saved and `too_big` says so; with git
+    repositories inside the checkout, nothing is saved and `nested` names them
+    unless `skip_nested`, which saves everything else. Either way the caller
     decides whether to delete anyway. Raises `SnapshotFailed` if git could not
-    save it, in which case nothing may be deleted unasked either.
+    save it — a file or directory it cannot read, say — in which case nothing
+    may be deleted unasked either.
+
+    `check_only` does everything short of writing the ref, so a close can find
+    out whether the work can be kept before it stops the agent.
     """
     script = preserve_script(
         workdir_for(session),
@@ -836,10 +934,12 @@ async def preserve_worktree(
         author_name=author_name,
         author_email=author_email,
         max_bytes=max_bytes,
+        check_only=check_only,
+        skip_nested=skip_nested,
     )
     result = await _run(conn, container, script, timeout=180)
     if not result.ok:
-        raise SnapshotFailed((result.stderr or result.stdout).strip()[:300] or "git failed")
+        raise SnapshotFailed(_what_git_said(result))
     return read_preserve_output(result.stdout)
 
 

@@ -1126,7 +1126,13 @@ async def start_session(
     return SessionOut.model_validate({**row, "start_note": start_note})
 
 
-def _too_big_to_keep(files: int, size: int) -> HTTPException:
+# Said when a refusal comes after the agent was stopped: the work changed while
+# the close was under way, so the check before it passed and the snapshot did
+# not. Nothing has been deleted, but the session is no longer as it was.
+_STOPPED_ALREADY = "Its agent was stopped, but nothing was deleted. "
+
+
+def _too_big_to_keep(files: int, size: int, *, stopped: bool = False) -> HTTPException:
     """The refusal the app turns into "close anyway?"."""
     limit = workspaces.CLOSE_SNAPSHOT_MAX_BYTES / 1_000_000
     return HTTPException(
@@ -1135,13 +1141,68 @@ def _too_big_to_keep(files: int, size: int) -> HTTPException:
             "code": "uncommitted_too_big",
             "message": (
                 f"This session has {workspaces.describe_uncommitted(files, size)}: more "
-                f"than the {limit:.0f} MB a hidden snapshot keeps. Closing it anyway "
-                "deletes them."
+                f"than the {limit:.0f} MB a hidden snapshot keeps. "
+                f"{_STOPPED_ALREADY if stopped else ''}Closing it anyway deletes them."
             ),
             "files": files,
             "bytes": size,
         },
     )
+
+
+def _nested_not_kept(nested: tuple[str, ...], *, stopped: bool = False) -> HTTPException:
+    """The refusal for git repositories inside the checkout. A snapshot records
+    only which commit each one is on, so what is in them cannot be kept."""
+    one = len(nested) == 1
+    return HTTPException(
+        status_code=409,
+        detail={
+            "code": "nested_repos",
+            "message": (
+                f"{', '.join(nested)} "
+                f"{'is a git repository of its' if one else 'are git repositories of their'} "
+                f"own, and a hidden snapshot cannot keep what is in {'it' if one else 'them'}. "
+                f"{_STOPPED_ALREADY if stopped else ''}Closing anyway deletes "
+                f"{'it' if one else 'them'}; the rest of the uncommitted changes are still kept."
+            ),
+            "nested": list(nested),
+        },
+    )
+
+
+def _not_saved(exc: Exception, *, stopped: bool = False) -> HTTPException:
+    if stopped:
+        said = (
+            "Its agent was stopped, but this session's uncommitted changes could not be "
+            "saved, so nothing was deleted."
+        )
+    else:
+        said = "Could not save this session's uncommitted changes, so it was not closed."
+    return HTTPException(
+        status_code=409,
+        detail={"code": "uncommitted_not_saved", "message": f"{said} Git said: {exc}"},
+    )
+
+
+def _refuse_unless_kept(found: workspaces.Preserved, *, stopped: bool = False) -> None:
+    if found.too_big:
+        raise _too_big_to_keep(found.files, found.bytes, stopped=stopped)
+    if found.nested:
+        raise _nested_not_kept(found.nested, stopped=stopped)
+
+
+class _NotRunning(Exception):
+    """The project's container is stopped or gone, so its files are out of reach."""
+
+
+async def _require_running(conn_ssh: Any, container: str) -> None:
+    # Every `docker exec` into a stopped container fails, which would read as
+    # git failing to save the work, and be refused with a "close anyway" that
+    # deletes nothing after all. Starting a stopped project just to close one
+    # of its sessions is not this button's to do.
+    found = await docker_remote.inspect(conn_ssh, container)
+    if found is None or found.state != "running":
+        raise _NotRunning(f"container {container} is {found.state if found else 'gone'}")
 
 
 async def _session_to_close(
@@ -1180,9 +1241,19 @@ async def session_uncommitted(
             principal.claims, project_id, require=CAN_OBSERVE
         )
         conn_ssh = await ssh.pool.get(ctx.target)
+        await _require_running(conn_ssh, ctx.container)
         found = await workspaces.uncommitted(conn_ssh, ctx.container, session_name)
     except NotFound as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except _NotRunning:
+        # Closing it now touches nothing on disk, so there is nothing to count.
+        return UncommittedOut(
+            files=0,
+            bytes=0,
+            limit_bytes=workspaces.CLOSE_SNAPSHOT_MAX_BYTES,
+            too_big=False,
+            stopped=True,
+        )
     except (SSHError, workspaces.SnapshotFailed) as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     return UncommittedOut(
@@ -1190,6 +1261,7 @@ async def session_uncommitted(
         bytes=found.bytes,
         limit_bytes=workspaces.CLOSE_SNAPSHOT_MAX_BYTES,
         too_big=found.bytes > workspaces.CLOSE_SNAPSHOT_MAX_BYTES,
+        nested=list(found.nested),
     )
 
 
@@ -1212,9 +1284,12 @@ async def delete_session(
     either may hold the only copy of work, and a "close this session" button
     should not be able to destroy that.
 
-    Refused with 409 when that work cannot be kept — too big for a snapshot, or
-    git failed — unless `force`, which the app sends once the person has been
-    told what will be lost.
+    Refused with 409 when that work cannot be kept — too big for a snapshot,
+    git repositories inside the checkout, or git failed — unless `force`, which
+    the app sends once the person has been told what will be lost.
+
+    With the project's container stopped or gone, the row goes and nothing on
+    disk is touched, the same as with an unreachable server.
     """
     session_name = sessions.sanitise_name(name)
     project, row = await _session_to_close(principal, project_id, session_name)
@@ -1224,17 +1299,28 @@ async def delete_session(
             principal.claims, project_id, require=CAN_OBSERVE
         )
         conn_ssh = await ssh.pool.get(ctx.target)
+        await _require_running(conn_ssh, ctx.container)
+        author_name = principal.email or "Moonphase"
+        author_email = principal.email or "moonphase@localhost"
         if not force:
-            # Before anything is stopped, so a refusal leaves the session
-            # exactly as it was. The snapshot below measures again once the
-            # agent has stopped and cannot add more; this first look is what
-            # keeps the usual refusal from stopping an agent for nothing.
+            # Everything that could keep the work from being saved, tried
+            # before anything is stopped so a refusal leaves the session exactly
+            # as it was: the size, repositories inside the checkout, and git
+            # capturing every file (one the agent made unreadable with sudo,
+            # say), short of writing the ref. The real snapshot below runs once
+            # the agent has stopped and cannot add more.
             try:
-                found = await workspaces.uncommitted(conn_ssh, ctx.container, session_name)
-            except workspaces.SnapshotFailed:
-                found = None
-            if found and found.bytes > workspaces.CLOSE_SNAPSHOT_MAX_BYTES:
-                raise _too_big_to_keep(found.files, found.bytes)
+                checked = await workspaces.preserve_worktree(
+                    conn_ssh,
+                    ctx.container,
+                    session_name,
+                    author_name=author_name,
+                    author_email=author_email,
+                    check_only=True,
+                )
+            except workspaces.SnapshotFailed as exc:
+                raise _not_saved(exc) from exc
+            _refuse_unless_kept(checked)
         # What the session last saw of its account's plan limits, before its
         # HOME — and the status-line file in it — goes. The monitor reads it
         # every couple of minutes too; this is the last word.
@@ -1256,31 +1342,24 @@ async def delete_session(
                     conn_ssh,
                     ctx.container,
                     session_name,
-                    author_name=principal.email or "Moonphase",
-                    author_email=principal.email or "moonphase@localhost",
+                    author_name=author_name,
+                    author_email=author_email,
+                    skip_nested=force,
                 )
             except workspaces.SnapshotFailed as exc:
                 if not force:
-                    raise HTTPException(
-                        status_code=409,
-                        detail={
-                            "code": "uncommitted_not_saved",
-                            "message": (
-                                "Could not save this session's uncommitted changes, so "
-                                f"it was not closed. Git said: {exc}"
-                            ),
-                        },
-                    ) from exc
+                    raise _not_saved(exc, stopped=True) from exc
                 log.warning("closing %s without its uncommitted work: %s", session_name, exc)
             else:
-                if kept.too_big and not force:
-                    raise _too_big_to_keep(kept.files, kept.bytes)
+                if not force:
+                    _refuse_unless_kept(kept, stopped=True)
             await workspaces.remove_worktree(conn_ssh, ctx.container, session_name)
             await sessions.remove_session_home(conn_ssh, ctx.container, session_name)
-    except (SSHError, NotFound) as exc:
-        # The row must still go: an unreachable server should not leave a
-        # session the user cannot remove. Nothing on disk was touched, and the
-        # directory it leaves is a leftover whose cleanup snapshots it first.
+    except (SSHError, NotFound, _NotRunning) as exc:
+        # The row must still go: an unreachable server, or a stopped project,
+        # should not leave a session the user cannot remove. Nothing on disk
+        # was touched, and the directory it leaves is a leftover, whose cleanup
+        # starts the container and snapshots it first.
         log.warning("could not clean up session %s: %s", session_name, exc)
 
     async with user_session(principal.claims) as conn:

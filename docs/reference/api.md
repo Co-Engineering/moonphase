@@ -74,8 +74,8 @@ own configuration at runtime rather than having it baked into the bundle.
 | `GET` | `/api/sessions` | Every session you can see, across all projects |
 | `GET`, `POST` | `/api/projects/{project_id}/sessions` | List, create |
 | `POST` | `/api/projects/{project_id}/sessions/start` | Start the harness |
-| `DELETE` | `/api/projects/{project_id}/sessions/{name}` | Remove, keeping its uncommitted work in a hidden snapshot first. `409` with a `code` when that work cannot be kept; `?force=true` removes it anyway |
-| `GET` | `/api/projects/{project_id}/sessions/{name}/uncommitted` | How many uncommitted files closing it would keep, and whether they are over the snapshot limit |
+| `DELETE` | `/api/projects/{project_id}/sessions/{name}` | Remove, keeping its uncommitted work in a hidden snapshot first. `409` with a `code` (`uncommitted_too_big`, `nested_repos`, `uncommitted_not_saved`) when that work cannot be kept; `?force=true` removes it anyway. With the project stopped, forgets the session and touches nothing on disk |
+| `GET` | `/api/projects/{project_id}/sessions/{name}/uncommitted` | How many uncommitted files closing it would keep, whether they are over the snapshot limit, which are git repositories of their own (`nested`), and whether the project is `stopped` |
 | `PATCH` | `/api/projects/{project_id}/sessions/{name}/rename` | Display name only — see [sessions](../concepts/sessions.md) |
 | `PUT` | `/api/projects/{project_id}/sessions/{name}/account` | Move one of your sessions to another of your accounts; restarts and resumes it |
 | `PUT` | `/api/projects/{project_id}/account` | Which of the owner's accounts their sessions here run on |
@@ -143,8 +143,8 @@ Only in sessions you own — they commit as the session's git identity.
 
 A refusal the caller can overrule comes back with `detail` as an object rather
 than a string — `{"code": "…", "message": "…"}`, plus whatever the question
-needs, such as `files` and `bytes` — so a client can ask the person and retry
-with `force`.
+needs, such as `files` and `bytes`, or the `nested` repositories — so a client
+can ask the person and retry with `force`.
 
 ## Previews
 

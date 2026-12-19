@@ -143,7 +143,9 @@ async def remove(
     snapshots it. A session whose row went while its server was unreachable
     becomes one of these with its checkout intact, so this is the last point at
     which that work can be saved. A directory whose work cannot be saved — too
-    much of it, or git failed — is left alone unless `force` says otherwise.
+    much of it, git repositories inside it, or git failed (on a directory it
+    cannot read, say, which `rm` as root would delete regardless) — is left
+    alone unless `force` says otherwise.
     """
     safe = [n for n in names if is_session_directory_name(n)]
     doomed: list[str] = []
@@ -157,6 +159,7 @@ async def remove(
                 name,
                 author_name="Moonphase",
                 author_email="moonphase@localhost",
+                skip_nested=force,
             )
         except workspaces.SnapshotFailed as exc:
             if not force:
@@ -167,6 +170,12 @@ async def remove(
                 kept[name] = (
                     f"{workspaces.describe_uncommitted(found.files, found.bytes)}: "
                     "more than a hidden snapshot keeps."
+                )
+                continue
+            if found.nested and not force:
+                kept[name] = (
+                    "It holds git repositories of their own, whose contents a hidden "
+                    f"snapshot cannot keep: {', '.join(found.nested)}."
                 )
                 continue
             if found.snapshot:

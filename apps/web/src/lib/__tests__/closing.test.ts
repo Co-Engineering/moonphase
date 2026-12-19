@@ -32,6 +32,32 @@ describe('the close confirmation', () => {
     expect(closeDetail(found(0))).toContain('Nothing is uncommitted.')
   })
 
+  it('names a repository inside the checkout instead of counting it as kept', () => {
+    // A snapshot records only which commit a nested repository is on, so its
+    // files used to come back as an empty folder after a promise to keep them.
+    const detail = closeDetail({ ...found(3), nested: ['vendor-lib'] })
+    expect(detail).toContain('2 uncommitted files will be kept in a hidden snapshot')
+    expect(detail).toContain(
+      'vendor-lib is a git repository of its own, whose contents a snapshot cannot keep, ' +
+        'so you will be asked before it is deleted.',
+    )
+  })
+
+  it('promises nothing kept when the repositories are all there is', () => {
+    const detail = closeDetail({ ...found(2), nested: ['a', 'b'] })
+    expect(detail).not.toContain('will be kept')
+    expect(detail).toContain('a, b are git repositories of their own')
+  })
+
+  it('says a stopped project leaves the folder where it is', () => {
+    // Closing then touches nothing on disk, so no snapshot is taken either.
+    const detail = closeDetail({ ...found(0), stopped: true })
+    expect(detail).toContain('Its project is stopped')
+    expect(detail).toContain('its worktree stays on the server')
+    expect(detail).not.toContain('removes its worktree')
+    expect(detail).not.toContain('hidden snapshot')
+  })
+
   it('warns ahead of time when there is too much to keep', () => {
     const detail = closeDetail(found(4210, 312_000_000))
     expect(detail).toContain('4210 files, 312.0 MB')
@@ -52,6 +78,18 @@ describe('closing anyway', () => {
     const err = new ApiError(409, 'Could not save: disk full.', 'uncommitted_not_saved', {})
     expect(closeAnywayQuestion(err, 'olol')).toBe(
       'Could not save: disk full. Close olol anyway? Its changes will be deleted.',
+    )
+  })
+
+  it('asks about repositories a snapshot cannot keep, in the words the server used', () => {
+    const err = new ApiError(
+      409,
+      'vendor-lib is a git repository of its own. Closing anyway deletes it.',
+      'nested_repos',
+      { nested: ['vendor-lib'] },
+    )
+    expect(closeAnywayQuestion(err, 'olol')).toBe(
+      'vendor-lib is a git repository of its own. Closing anyway deletes it. Close olol anyway?',
     )
   })
 
