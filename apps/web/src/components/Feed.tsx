@@ -5,11 +5,20 @@ import {
   uploadSessionFile,
   type DiffLine,
   type FeedEvent,
+  type FeedQuestion,
   type Prompt,
   type TodoItem,
 } from '../lib/api'
 import { readDraft, writeDraft } from '../lib/feedDraft'
 import { keepFeedSocket } from '../lib/feedSocket'
+import { copyText } from '../lib/clipboard'
+import {
+  answersByCall,
+  diffForQuestion,
+  isChosen,
+  lastAsked,
+  planPreview,
+} from '../lib/feedContent'
 import { Markdown } from './Markdown'
 
 // Mirrors the backend's own limit (feed.py's and terminal.py's
@@ -162,9 +171,11 @@ function attachSidechainThreads(events: FeedEvent[]): FeedListRow[] {
  * Folds a run of `TOOL_BURST_MIN_SIZE`+ plain tool calls into one collapsed
  * row. A call carrying a diff is never folded in — an Edit or Write worth
  * approving on its own merits must stay visible, not buried in a summary
- * someone has to expand to notice. A row already carrying a sidechain
- * thread is left alone too: it renders as its own `SubagentThread`, not a
- * plain tool line, so it shouldn't be swallowed into a burst summary either.
+ * someone has to expand to notice. A plan or a set of questions stays out
+ * for the same reason: each is a card to read before answering. A row
+ * already carrying a sidechain thread is left alone too: it renders as its
+ * own `SubagentThread`, not a plain tool line, so it shouldn't be swallowed
+ * into a burst summary either.
  */
 function groupToolBursts(rows: FeedListRow[]): FeedListRow[] {
   const out: FeedListRow[] = []
@@ -178,7 +189,7 @@ function groupToolBursts(rows: FeedListRow[]): FeedListRow[] {
     run = []
   }
   for (const row of rows) {
-    if (row.kind === 'event' && !row.thread && row.event.kind === 'tool' && !row.event.diff?.length) {
+    if (row.kind === 'event' && !row.thread && isPlainToolCall(row.event)) {
       run.push(row.event)
       continue
     }
@@ -187,6 +198,12 @@ function groupToolBursts(rows: FeedListRow[]): FeedListRow[] {
   }
   flush()
   return out
+}
+
+function isPlainToolCall(event: FeedEvent): boolean {
+  return (
+    event.kind === 'tool' && !event.diff?.length && !event.plan && !event.questions?.length
+  )
 }
 
 function formatEventTime(at: number): string {
@@ -510,13 +527,16 @@ export function Feed({
   }, [send, message, attachments, draftKey, projectId, session])
 
   // An edit awaiting approval: show its diff with the question, so the answer
-  // is made on the change rather than on a file name.
+  // is made on the change rather than on a file name. Only when the question
+  // is about that edit (see `diffForQuestion`): under any other question the
+  // newest diff is an unrelated one, already applied.
   // Not under a list picked by highlight (folder trust and the like): those
-  // are never about an edit, and the newest diff would be an unrelated one.
+  // are never about an edit.
   const pendingDiff =
-    prompt && !prompt.context
-      ? [...events].reverse().find((e) => e.kind === 'tool' && e.diff?.length)
-      : undefined
+    prompt && !prompt.context ? diffForQuestion(prompt.question, events) : undefined
+
+  // The answers to each question card, which arrive on a later result.
+  const answers = useMemo(() => answersByCall(events), [events])
 
   // Sidechain runs are paired with the Task call that spawned them, then a
   // stamp is inserted before a real time gap, then a run of plain tool
@@ -544,11 +564,9 @@ export function Feed({
   // What you last asked for, pinned above the scroll so it survives being
   // buried under everything the agent did in response — the terminal has no
   // equivalent (there's nothing to pin above a real PTY), which is exactly
-  // why this exists here instead.
-  const lastUserMessage = useMemo(
-    () => [...events].reverse().find((e) => e.kind === 'user'),
-    [events],
-  )
+  // why this exists here instead. Harness notes, compactions and commands
+  // that only change a setting never take it over (see `lastAsked`).
+  const lastUserMessage = useMemo(() => lastAsked(events), [events])
   const scrollToEvent = useCallback((id: string) => {
     document.getElementById(`feed-event-${id}`)?.scrollIntoView({ block: 'start' })
   }, [])
@@ -598,7 +616,7 @@ export function Feed({
               </div>
             ) : (
               <div key={row.event.id} id={`feed-event-${row.event.id}`}>
-                <FeedRow event={row.event} agent={agent} />
+                <FeedRow event={row.event} agent={agent} answered={answers.get(row.event.id)} />
               </div>
             ),
           )
@@ -941,6 +959,111 @@ function Screenshot({
   )
 }
 
+/** Non-blank lines a collapsed plan shows: enough to see its shape. */
+const PLAN_PREVIEW_LINES = 10
+
+/**
+ * A plan the agent asks to have approved, readable before it is approved.
+ *
+ * Collapsed to its first lines, because a plan runs to pages and this is a
+ * phone screen, and expanded in place like a diff. Copy takes the whole plan
+ * as the markdown it was written in. Read-only: it is approved or not with
+ * the question's own buttons, exactly as before.
+ */
+function PlanCard({ plan, dim }: { plan: string; dim: string }) {
+  const [open, setOpen] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const preview = useMemo(() => planPreview(plan, PLAN_PREVIEW_LINES), [plan])
+
+  useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(false), 2000)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+
+  return (
+    <div className={`feed-row feed-plan${dim}`}>
+      <div className="feed-plan-head">
+        <span className="feed-plan-label">Plan</span>
+        <button
+          type="button"
+          className="feed-plan-copy"
+          onClick={() => void copyText(plan).then(setCopied)}
+        >
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </div>
+      <div className="feed-plan-body">
+        <Markdown text={open || !preview.more ? plan : preview.text} />
+      </div>
+      {preview.more && (
+        <button
+          type="button"
+          className={`feed-plan-toggle${open ? ' open' : ''}`}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <span className="disclose" aria-hidden="true" />
+          {open ? 'Collapse plan' : 'Expand plan'}
+        </button>
+      )}
+    </div>
+  )
+}
+
+/**
+ * Questions the agent asked with options to pick from, each option with the
+ * description the terminal shows under it; the prompt's own buttons carry
+ * only a shortened label. Read-only: answering stays on those buttons. Once
+ * the answers arrive the picked options are marked and the answer is shown
+ * as given, which also covers one typed instead of picked.
+ */
+function QuestionCard({
+  questions,
+  answered,
+  dim,
+}: {
+  questions: FeedQuestion[]
+  answered?: FeedQuestion[]
+  dim: string
+}) {
+  return (
+    <div className={`feed-row feed-ask${dim}`}>
+      {questions.map((q, index) => {
+        const answer = answered?.find((a) => a.question === q.question)?.answer ?? null
+        const header = [q.header, q.multi_select ? 'pick any' : ''].filter(Boolean).join(' · ')
+        return (
+          <div key={index} className="feed-ask-question">
+            {header && <div className="feed-ask-header">{header}</div>}
+            <div className="feed-ask-text">{q.question}</div>
+            <ol className="feed-ask-options">
+              {q.options.map((option, i) => {
+                const chosen = isChosen(option.label, answer, q.multi_select)
+                return (
+                  <li key={i} className={`feed-ask-option${chosen ? ' chosen' : ''}`}>
+                    <span className="feed-ask-option-label">
+                      {chosen && <span className="sr-only">Picked: </span>}
+                      {option.label}
+                    </span>
+                    {option.description && (
+                      <span className="feed-ask-option-description">{option.description}</span>
+                    )}
+                  </li>
+                )
+              })}
+            </ol>
+            {answer !== null && (
+              <div className="feed-ask-answer">
+                <span className="feed-ask-answer-label">Answer</span>
+                {answer}
+              </div>
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
 const TODO_STATUS_GLYPH: Record<TodoItem['status'], string> = {
   completed: '✓',
   in_progress: '◐',
@@ -1110,6 +1233,7 @@ export function FeedRow({
   event,
   suppressSidechainDim = false,
   agent = 'Claude',
+  answered,
 }: {
   event: FeedEvent
   /** True only from inside a `SubagentThread` — its own wrapper already
@@ -1119,10 +1243,40 @@ export function FeedRow({
   suppressSidechainDim?: boolean
   /** Who the agent's own rows are from. See `Feed`'s prop of the same name. */
   agent?: string
+  /** For a question card: the same questions with their answers, once given. */
+  answered?: FeedQuestion[]
 }) {
   const dim = event.sidechain && !suppressSidechainDim ? ' sidechain' : ''
 
+  if (event.kind === 'command') {
+    // Typed at the harness's own prompt rather than asked of the agent: a
+    // small chip, not a "You" message.
+    return (
+      <div className={`feed-row feed-command${dim}`}>
+        <span className="feed-command-chip" title="Run at the agent's own prompt">
+          {event.text}
+        </span>
+      </div>
+    )
+  }
+
+  if (event.kind === 'compaction') {
+    // Above this line the agent has only a summary to go on, which is worth
+    // knowing when it seems to have forgotten something.
+    return <div className={`feed-compaction${dim}`}>{event.text}</div>
+  }
+
+  if (event.kind === 'system') {
+    return <div className={`feed-row feed-note${dim}`}>{event.text}</div>
+  }
+
   if (event.kind === 'tool') {
+    if (event.plan) {
+      return <PlanCard plan={event.plan} dim={dim} />
+    }
+    if (event.questions?.length) {
+      return <QuestionCard questions={event.questions} answered={answered} dim={dim} />
+    }
     if (event.diff?.length) {
       return (
         <div className={`feed-row${dim}`}>

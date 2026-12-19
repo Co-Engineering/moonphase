@@ -124,6 +124,29 @@ does not.
 Signing out forgets every draft on the device, so the next person to sign in on a shared
 computer does not find yours. A session shared with you to watch never shows a draft.
 
+### What you see in it
+
+- **Plans.** When Claude Code finishes planning and asks to start, the plan appears as a
+  card: its first lines, **Expand plan** for the rest, and **Copy** to take the whole
+  plan as markdown. Approve or reject it with the buttons under the question, as before.
+- **Questions with options.** When Claude asks you to pick between options, the feed shows
+  each question with every option and the explanation under it. The buttons under the
+  question still do the answering; the card is there so you can read first. Once you
+  have answered, the card marks what you picked.
+- **Edits waiting for approval.** Under *Do you want to make this edit to auth.py?* you
+  see that edit's change, and under Antigravity's *Accept this file edit?* or *Allow
+  creation of this file?* the change it asks about. A diff appears only under a question
+  about an edit, so a question about a command never carries an unrelated, older edit.
+- **Commands you typed in the terminal** (`/compact`, `/model`, `! git status`) show as
+  small chips, and what they printed is left out. **A compaction** shows as a line across
+  the feed: above it, Claude has only a summary of the conversation to go on. Notes from
+  Claude Code itself, like a background task finishing or *Interrupted*, appear in small
+  italics.
+- **Last asked**, pinned at the top, is the last thing you asked for, including a message
+  you sent while Claude was still working. A command takes its place only when it carries
+  a request Claude goes to work on, like `/goal fix the failing tests`. One that changes a
+  setting (`/model opus`) or compacts the conversation does not, and neither do notes.
+
 ## Send a photo
 
 The **+** button next to the message box opens your photo library or camera. Pick or take

@@ -278,6 +278,46 @@ def _wraps_option_above(lines: list[str], index: int, below_key: str) -> bool:
     return False
 
 
+# Columns a dialog's own border and padding can take at the pane's right edge:
+# a line wrapped inside the dialog stops a little short of the pane's width.
+_WRAP_MARGIN = 4
+# Where a sentence ends inside a line, so the one before the question is left out.
+_SENTENCE_END = re.compile(r"[.?!](?:\s|$)")
+
+
+def _wrapped_question(lines: list[str], index: int) -> str:
+    """The question ending on `lines[index]`, with its start from the lines above.
+
+    At a phone's width Claude Code breaks "Do you want to make this edit to
+    SettingsPanel.tsx?" after "to", and the line with the "?" on it is then
+    the file's name alone: that was shown as the question, and the feed could
+    not tell which edit it was about. A line above is part of the question
+    when the text runs on from it — the first word of the line under it would
+    not have fitted on it — and only from the end of the sentence before, so
+    a heading or a warning above the question is never taken in.
+    """
+    width = max(len(line.rstrip()) for line in lines) - _WRAP_MARGIN
+    question = " ".join(_drop_side_panel(lines[index]).split())
+    below = question
+    for above in range(index - 1, max(-1, index - 5), -1):
+        line = lines[above]
+        text = " ".join(_drop_side_panel(line).split())
+        if not text or _OPTION.match(line) or not any(c.isalnum() for c in text):
+            break
+        if len(line.rstrip()) + 1 + len(below.split(" ", 1)[0]) <= width:
+            # There was room for more on it: the line under it starts afresh.
+            break
+        ends = list(_SENTENCE_END.finditer(text))
+        if ends:
+            start = text[ends[-1].end() :].strip()
+            if start:
+                question = f"{start} {question}"
+            break
+        question = f"{text} {question}"
+        below = text
+    return question
+
+
 @dataclass
 class Prompt:
     """A blocking question, reduced to something tappable."""
@@ -502,7 +542,7 @@ def parse_prompt(pane: str, signals: ActivitySignals) -> Prompt | None:
         if not fallback:
             fallback = text
         if "?" in text:
-            question = text
+            question = _wrapped_question(lines, index)
             break
 
     question = question or fallback or _question_excerpt(pane, matched)

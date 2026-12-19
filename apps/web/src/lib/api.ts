@@ -569,7 +569,13 @@ export interface DiffLine {
 
 export interface FeedEvent {
   id: string
-  kind: 'user' | 'assistant' | 'thinking' | 'tool' | 'result' | 'system'
+  /**
+   * `system` is a note from the harness itself (a background task finished,
+   * an interruption), `command` a command typed at the harness's own prompt
+   * (`/compact`, `! git status`), and `compaction` where the harness
+   * summarised the conversation to make room. None of them is a request.
+   */
+  kind: 'user' | 'assistant' | 'thinking' | 'tool' | 'result' | 'system' | 'command' | 'compaction'
   text: string
   at: string | null
   tool: string | null
@@ -586,6 +592,22 @@ export interface FeedEvent {
   image_data: string | null
   /** A TodoWrite call's own checklist, so the feed can pin the current plan. */
   todos: TodoItem[] | null
+  /** The plan an ExitPlanMode call asks to have approved, as markdown.
+   *  Absent from older servers. */
+  plan?: string | null
+  /** An AskUserQuestion call's questions; on its result, the same questions
+   *  with `answer` filled in. Absent from older servers. */
+  questions?: FeedQuestion[] | null
+}
+
+export interface FeedQuestion {
+  question: string
+  /** The short tag the harness shows above the question. */
+  header: string
+  multi_select: boolean
+  options: { label: string; description: string }[]
+  /** Only on a result's copy: what was picked, or typed instead. */
+  answer: string | null
 }
 
 export interface TodoItem {
