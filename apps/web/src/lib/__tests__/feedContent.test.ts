@@ -1,6 +1,13 @@
 import { describe, expect, it } from 'vitest'
 import type { FeedEvent, FeedQuestion } from '../api'
-import { answersByCall, diffForQuestion, editTarget, isChosen, planPreview } from '../feedContent'
+import {
+  answersByCall,
+  diffForQuestion,
+  editTarget,
+  isChosen,
+  lastAsked,
+  planPreview,
+} from '../feedContent'
 
 function ev(over: Partial<FeedEvent>): FeedEvent {
   return {
@@ -98,6 +105,111 @@ describe('the diff shown with a pending question', () => {
     expect(
       diffForQuestion('Do you want to make this edit to auth.py?', [edit, asked]),
     ).toBeUndefined()
+  })
+
+  it('looks no further back than a command you ran either', () => {
+    const goal = ev({ id: 'goal', kind: 'command', text: '/goal tidy it up' })
+    expect(
+      diffForQuestion('Do you want to make this edit to auth.py?', [edit, goal]),
+    ).toBeUndefined()
+  })
+
+  it('is nothing when the newest edit to that file has no diff, not an older one', () => {
+    // The newest call is the one waiting; an older one was already applied.
+    const empty = ev({ id: 'empty', tool: 'Edit', text: '/workspace/src/auth.py', diff: null })
+    expect(
+      diffForQuestion('Do you want to make this edit to auth.py?', [edit, empty]),
+    ).toBeUndefined()
+  })
+
+  it('finds a file whose path was shortened from the left for the row', () => {
+    // A path too long for one row keeps its end, which is where the name is.
+    const deep = ev({ id: 'deep', tool: 'Edit', text: '…/very/deep/src/auth.py', diff: aDiff })
+    expect(diffForQuestion('Do you want to make this edit to auth.py?', [deep])).toBe(deep)
+  })
+})
+
+/**
+ * Antigravity asks "Accept this file edit?" before an edit_file call and
+ * "Allow creation of this file?" before a write_file, and names no file in
+ * either. The diff is that tool's newest call, which is the one waiting.
+ */
+describe('the diff shown with an Antigravity question', () => {
+  const asked = ev({ id: 'ask', kind: 'user', text: 'greet everyone' })
+  const editFile = ev({ id: 'edit', tool: 'edit_file', text: '/workspace/greet.txt', diff: aDiff })
+  const writeFile = ev({ id: 'write', tool: 'write_file', text: '/workspace/new.txt', diff: aDiff })
+
+  it('reads which tool each question is for', () => {
+    expect(editTarget('Accept this file edit?')).toEqual({ tool: 'edit_file', file: null })
+    expect(editTarget('Allow creation of this file?')).toEqual({ tool: 'write_file', file: null })
+    expect(editTarget('Run this command?')).toBeNull()
+    expect(editTarget('Allow access to this file?')).toBeNull()
+  })
+
+  it('is the edit an edit question is about', () => {
+    expect(diffForQuestion('Accept this file edit?', [asked, writeFile, editFile])).toBe(editFile)
+  })
+
+  it('is the new file a creation question is about', () => {
+    expect(diffForQuestion('Allow creation of this file?', [asked, writeFile, editFile])).toBe(
+      writeFile,
+    )
+  })
+
+  it('is nothing under a question about a command', () => {
+    const run = ev({ id: 'run', tool: 'run_command', text: 'touch x' })
+    expect(diffForQuestion('Run this command?', [asked, editFile, run])).toBeUndefined()
+  })
+
+  it('looks no further back than the last thing you asked for', () => {
+    expect(diffForQuestion('Accept this file edit?', [editFile, asked])).toBeUndefined()
+  })
+})
+
+/**
+ * "Last asked" is the request the agent is working on. A slash command only
+ * takes it over when it carries a request of its own and the agent went to
+ * work on it; a setting changed or a conversation compacted does not.
+ */
+describe('what you last asked for', () => {
+  const asked = ev({ id: 'ask', kind: 'user', text: 'add a health endpoint' })
+  const reply = ev({ id: 'reply', kind: 'assistant', text: 'On it.' })
+
+  it('is the newest message you sent', () => {
+    const next = ev({ id: 'next', kind: 'user', text: 'and a readiness probe' })
+    expect(lastAsked([asked, reply, next])).toBe(next)
+  })
+
+  it('is not the prompt a sub-agent was started with', () => {
+    const sub = ev({ id: 'sub', kind: 'user', text: 'find the routers', sidechain: true })
+    expect(lastAsked([asked, reply, sub])).toBe(asked)
+  })
+
+  it('is a command with a request the agent went to work on', () => {
+    const goal = ev({ id: 'goal', kind: 'command', text: '/goal close the fixed issues' })
+    const work = ev({ id: 'work', kind: 'tool', tool: 'Bash', text: 'gh issue list' })
+    expect(lastAsked([asked, reply, goal, work])).toBe(goal)
+  })
+
+  it('is not a command the agent did not start on', () => {
+    const model = ev({ id: 'model', kind: 'command', text: '/model opus' })
+    const compact = ev({ id: 'compact', kind: 'command', text: '/compact keep the routes' })
+    const divider = ev({ id: 'divider', kind: 'compaction', text: 'Conversation compacted' })
+    expect(lastAsked([asked, reply, model])).toBe(asked)
+    expect(lastAsked([asked, reply, compact, divider])).toBe(asked)
+  })
+
+  it('is not a command with nothing after its name, even when work follows it', () => {
+    // After a usage limit resets, Claude Code carries on with the request
+    // before; the command only set that up.
+    const limits = ev({ id: 'limits', kind: 'command', text: '/rate-limit-options' })
+    expect(lastAsked([asked, reply, limits, reply])).toBe(asked)
+  })
+
+  it('is not a command a background task woke the agent after', () => {
+    const effort = ev({ id: 'effort', kind: 'command', text: '/effort high' })
+    const note = ev({ id: 'note', kind: 'system', text: 'Background command finished' })
+    expect(lastAsked([asked, reply, effort, note, reply])).toBe(asked)
   })
 })
 

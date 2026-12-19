@@ -69,15 +69,18 @@ something unusual.
   question still do the answering; the card is there so you can read first. Once you
   have answered, the card marks what you picked.
 - **Edits waiting for approval.** Under *Do you want to make this edit to auth.py?* you
-  see that edit's change. A diff appears only when the question names the file it
-  changes, so a question about a command never carries an unrelated, older edit.
+  see that edit's change, and under Antigravity's *Accept this file edit?* or *Allow
+  creation of this file?* the change it asks about. A diff appears only under a question
+  about an edit, so a question about a command never carries an unrelated, older edit.
 - **Commands you typed in the terminal** (`/compact`, `/model`, `! git status`) show as
   small chips, and what they printed is left out. **A compaction** shows as a line across
   the feed: above it, Claude has only a summary of the conversation to go on. Notes from
   Claude Code itself, like a background task finishing or *Interrupted*, appear in small
   italics.
-- **Last asked**, pinned at the top, is always the last thing you asked for. Commands,
-  notes and compactions never take its place.
+- **Last asked**, pinned at the top, is the last thing you asked for, including a message
+  you sent while Claude was still working. A command takes its place only when it carries
+  a request Claude goes to work on, like `/goal fix the failing tests`. One that changes a
+  setting (`/model opus`) or compacts the conversation does not, and neither do notes.
 
 ## Send a photo
 

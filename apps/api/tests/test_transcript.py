@@ -78,6 +78,30 @@ def test_tool_summaries_pick_the_useful_field() -> None:
         assert events[0].text == expected, name
 
 
+def test_a_path_too_long_for_its_row_keeps_the_files_name() -> None:
+    """The end of a path says which file it is, and the feed finds the edit an
+    approval asks about by that name; cut from the right, the name was gone."""
+    path = "/workspace/" + "very-deeply-nested-directory/" * 6 + "auth.py"
+    assert len(path) > 160
+    events = CLAUDE.parse_transcript_record(
+        record(
+            message={
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use", "id": "t", "name": "Edit",
+                        "input": {"file_path": path, "old_string": "a", "new_string": "b"},
+                    }
+                ],
+            }
+        )
+    )
+    text = events[0].text
+    assert len(text) == 160
+    assert text.startswith("…")
+    assert text.endswith("/very-deeply-nested-directory/auth.py")
+
+
 def _todo_write_record(todos: object) -> dict:
     return record(
         message={

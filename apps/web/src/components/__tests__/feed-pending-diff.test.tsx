@@ -100,6 +100,32 @@ describe('the diff shown with a pending question', () => {
     expect(prompt.querySelector('.diff')).toBeNull()
   })
 
+  it("appears under Antigravity's question about an edit, which names no file", async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => emptyPage()))
+    vi.stubGlobal('WebSocket', StubSocket)
+    render(<Feed projectId="p1" session="s1" running agent="Antigravity" />)
+
+    const asked: FeedEvent = {
+      ...edit,
+      id: 'ask',
+      kind: 'user',
+      text: 'greet',
+      tool: null,
+      diff: null,
+    }
+    const editFile: FeedEvent = {
+      ...edit,
+      id: 'agy-edit',
+      tool: 'edit_file',
+      text: '/workspace/greet.txt',
+    }
+    push(await nextSocket(), [asked, editFile], 'Accept this file edit?')
+
+    await screen.findByText('Accept this file edit?')
+    const prompt = document.querySelector('.feed-prompt') as HTMLElement
+    expect(prompt.textContent).toContain('MARKER_ADDED_LINE')
+  })
+
   it('stays away from a question about another file', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => emptyPage()))
     vi.stubGlobal('WebSocket', StubSocket)

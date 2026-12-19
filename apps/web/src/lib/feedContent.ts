@@ -9,9 +9,32 @@ import type { FeedEvent, FeedQuestion } from './api'
  */
 const EDIT_QUESTION = /Do you want to (make this edit to|create|overwrite|write to) (.+?)\?\s*$/i
 
-/** The file a pending question asks to change, and with which tool. */
-export function editTarget(question: string): { tool: 'Edit' | 'Write'; file: string } | null {
-  const match = EDIT_QUESTION.exec(question.trim())
+/**
+ * Antigravity's questions before its own edit_file and write_file calls, as
+ * listed in its prompt patterns (harness/antigravity.py). They name no file:
+ * agy shows the path on a line of its own above, which the prompt does not
+ * carry.
+ */
+const AGY_EDIT_QUESTIONS: [RegExp, string][] = [
+  [/\bAccept this file edit\?\s*$/i, 'edit_file'],
+  [/\bAllow creation of this file\?\s*$/i, 'write_file'],
+]
+
+/**
+ * What a pending question asks to change: the tool that would change it,
+ * and the file's name when the question gives one.
+ */
+export interface EditTarget {
+  tool: string
+  file: string | null
+}
+
+export function editTarget(question: string): EditTarget | null {
+  const trimmed = question.trim()
+  for (const [pattern, tool] of AGY_EDIT_QUESTIONS) {
+    if (pattern.test(trimmed)) return { tool, file: null }
+  }
+  const match = EDIT_QUESTION.exec(trimmed)
   if (!match) return null
   // The name may be shown relative to home or to the working directory; the
   // diff's own path is absolute, so only the part after either prefix counts.
@@ -24,6 +47,11 @@ function names(path: string, file: string): boolean {
   return path === file || path.endsWith(`/${file}`)
 }
 
+/** Something you typed: a message, or a command at the harness's own prompt. */
+function typedByYou(event: FeedEvent): boolean {
+  return !event.sidechain && (event.kind === 'user' || event.kind === 'command')
+}
+
 /**
  * The change a pending question asks about, or undefined when it asks about
  * something else.
@@ -31,26 +59,61 @@ function names(path: string, file: string): boolean {
  * The newest diff in the feed used to be shown under any question at all, so
  * a Bash approval read as approval of an edit that had been applied minutes
  * before. Now a diff is shown only under a question about an edit, and only
- * the newest change of the same kind to a file of the name the question
- * gives, made since you last asked for something: a pending edit always
- * belongs to the current turn. This is a stopgap. Nothing in the transcript
- * says yet which call a prompt is for, so two edits to files with the same
- * name could still be confused — but never an edit with a command.
+ * for the newest call of the tool it is about — to a file of the name the
+ * question gives, when it gives one — made since you last typed anything: a
+ * pending edit is always the newest of its kind, and always belongs to the
+ * current turn. When that call has no diff to show, none is shown, rather
+ * than an older one already applied. This is a stopgap. Nothing in the
+ * transcript says yet which call a prompt is for, so two edits to files with
+ * the same name could still be confused — but never an edit with a command.
  */
 export function diffForQuestion(question: string, events: FeedEvent[]): FeedEvent | undefined {
   const target = editTarget(question)
   if (!target) return undefined
   for (let i = events.length - 1; i >= 0; i--) {
     const event = events[i]
-    if (event.kind === 'user' && !event.sidechain) break
+    if (typedByYou(event)) break
+    if (event.kind !== 'tool' || event.tool !== target.tool) continue
+    if (target.file !== null && !names(event.text, target.file)) continue
+    return event.diff?.length ? event : undefined
+  }
+  return undefined
+}
+
+/** Events that are the agent at work. */
+const AGENT_AT_WORK = new Set(['assistant', 'thinking', 'tool', 'result'])
+
+/** A slash command with something typed after its name: `/goal fix the tests`. */
+const COMMAND_WITH_REQUEST = /^\/\S+\s+\S/
+
+/**
+ * What you last asked the agent for, pinned above the feed: the newest
+ * message you sent it, leaving out the prompt a sub-agent was started with.
+ *
+ * A slash command counts too when something was typed after its name and
+ * the agent went straight to work on it. `/goal fix the tests`, or a custom
+ * command or skill given arguments, is a request in all but form, and the
+ * agent can spend hours on it. A command that changes a setting or compacts
+ * the conversation (`/model opus`, `/compact`) is dealt with by Claude Code
+ * itself, so what comes after it is the next thing you typed, or nothing.
+ * One with nothing after its name is left out even when work follows it:
+ * after `/rate-limit-options` Claude Code goes back to the request before.
+ */
+export function lastAsked(events: FeedEvent[]): FeedEvent | undefined {
+  let after: FeedEvent | undefined
+  for (let i = events.length - 1; i >= 0; i--) {
+    const event = events[i]
+    if (event.sidechain) continue
+    if (event.kind === 'user') return event
     if (
-      event.kind === 'tool' &&
-      event.tool === target.tool &&
-      event.diff?.length &&
-      names(event.text, target.file)
+      event.kind === 'command' &&
+      after !== undefined &&
+      AGENT_AT_WORK.has(after.kind) &&
+      COMMAND_WITH_REQUEST.test(event.text)
     ) {
       return event
     }
+    after = event
   }
   return undefined
 }

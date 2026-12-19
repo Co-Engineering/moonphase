@@ -102,16 +102,25 @@ _TOOL_SUMMARY_FIELD = {
 }
 
 
+# Fields holding the path of the file a tool works on.
+_PATH_FIELDS = {"file_path", "notebook_path"}
+
+
 def _summarise_tool(name: str, tool_input: Any) -> str:
     if not isinstance(tool_input, dict):
         return ""
     field = _TOOL_SUMMARY_FIELD.get(name)
     value = tool_input.get(field) if field else None
+    is_path = field in _PATH_FIELDS and value is not None
     if value is None:
         value = next(
             (v for v in tool_input.values() if isinstance(v, str) and v.strip()), ""
         )
     text = " ".join(str(value).split())
+    if is_path and len(text) > 160:
+        # The end of a path is the part that says which file it is, and the
+        # feed finds the edit an approval is about by the file's name.
+        return "…" + text[-159:]
     return text[:160]
 
 
@@ -329,6 +338,61 @@ def _harness_turn(text: str) -> tuple[str, str] | None:
     if _INTERRUPTED.fullmatch(text):
         return "system", "Interrupted"
     return None
+
+
+def _queued_text(prompt: Any) -> str:
+    if isinstance(prompt, str):
+        return prompt.strip()
+    if isinstance(prompt, list):
+        return "\n".join(
+            str(block.get("text", "")).strip()
+            for block in prompt
+            if isinstance(block, dict) and block.get("type") == "text"
+        ).strip()
+    return ""
+
+
+def _queued_prompt(record: dict[str, Any]) -> list[Any]:
+    """A message the person sent while the agent was working, or nothing.
+
+    Claude Code 2.1 holds on to a message typed mid-turn — at its own prompt,
+    or from the feed, which only stops you while a question is showing — and
+    hands it to the agent at its next step as a `queued_command` attachment.
+    No `user` record is ever written for it, so the message never reached the
+    feed, and "Last asked" went on showing the request before it while the
+    agent acted on the new one. Only what the person typed counts, which
+    Claude Code marks with a human origin and checks the same way itself; a
+    background task reporting back mid-turn is queued like this too, and
+    stays out as before.
+    """
+    from ..transcript import TranscriptEvent
+
+    queued = record.get("attachment")
+    if not isinstance(queued, dict) or queued.get("type") != "queued_command":
+        return []
+    origin = queued.get("origin")
+    if not isinstance(origin, dict) or origin.get("kind") != "human":
+        return []
+    if queued.get("isMeta") or queued.get("commandMode", "prompt") != "prompt":
+        return []
+    text = _queued_text(queued.get("prompt"))
+    if not text:
+        return []
+    kind = "user"
+    own = _harness_turn(text)
+    if own is not None:
+        kind, text = own
+    if not kind:
+        return []
+    return [
+        TranscriptEvent(
+            id=str(record.get("uuid") or ""),
+            kind=kind,
+            text=text,
+            at=record.get("timestamp"),
+            sidechain=bool(record.get("isSidechain")),
+        )
+    ]
 
 
 def _compaction(record: dict[str, Any]) -> list[Any]:
@@ -765,7 +829,8 @@ class ClaudeCode(Harness):
 
         Only `user` and `assistant` records carry conversation; the rest are
         bookkeeping (file history, modes, titles) that a reader does not want
-        to see, apart from the boundary a compaction leaves. Thinking blocks
+        to see, apart from the boundary a compaction leaves and a message
+        the person sent while the agent was working. Thinking blocks
         are emitted but tagged, so the UI can offer them without them
         dominating a small screen.
 
@@ -781,6 +846,8 @@ class ClaudeCode(Harness):
         kind = record.get("type")
         if kind == "system":
             return _compaction(record)
+        if kind == "attachment":
+            return _queued_prompt(record)
         if kind not in ("user", "assistant"):
             return []
         # Meta records are Claude Code talking to the model in the person's

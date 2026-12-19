@@ -182,3 +182,70 @@ def test_an_assistant_reply_quoting_a_tag_is_left_alone() -> None:
         },
     }
     assert parsed(record) == [("assistant", "<bash-input>ls</bash-input>")]
+
+
+# --- messages sent while the agent works --------------------------------------
+
+
+def queued(prompt, **attachment) -> dict:
+    """A message Claude Code held while the agent worked, as 2.1 records it."""
+    return {
+        "type": "attachment",
+        "uuid": "q1",
+        "timestamp": "2026-12-01T10:05:00Z",
+        "isSidechain": False,
+        "attachment": {
+            "type": "queued_command",
+            "prompt": prompt,
+            "commandMode": "prompt",
+            "origin": {"kind": "human"},
+            **attachment,
+        },
+    }
+
+
+def test_a_message_sent_while_the_agent_worked_is_yours() -> None:
+    """Claude Code writes no `user` record for it, only this attachment, so it
+    never reached the feed and "Last asked" went on showing the request before."""
+    events = CLAUDE.parse_transcript_record(queued("and add a readiness probe too"))
+    assert [(e.id, e.kind, e.text, e.at) for e in events] == [
+        ("q1", "user", "and add a readiness probe too", "2026-12-01T10:05:00Z")
+    ]
+
+
+def test_a_message_with_a_picture_keeps_its_words() -> None:
+    """A pasted picture makes the message a list of blocks; the words are still it."""
+    record = queued(
+        [
+            {"type": "text", "text": "this is what I see"},
+            {"type": "image", "source": {"type": "base64", "data": "AAAA"}},
+        ]
+    )
+    assert parsed(record) == [("user", "this is what I see")]
+
+
+def test_a_background_task_reporting_back_mid_turn_stays_out() -> None:
+    """Queued the same way, but nobody typed it."""
+    notification = queued(
+        "<task-notification>\n<task-id>b1</task-id>\n</task-notification>",
+        commandMode="task-notification",
+        origin={"kind": "task-notification"},
+    )
+    assert parsed(notification) == []
+    older = queued("<task-notification></task-notification>", commandMode="task-notification")
+    del older["attachment"]["origin"]
+    assert parsed(older) == []
+
+
+def test_only_what_a_person_typed_is_taken_as_theirs() -> None:
+    """Claude Code tells a person's message by its human origin; so does this."""
+    assert parsed(queued("from another agent", origin={"kind": "peer"})) == []
+    assert parsed(queued("carried over", origin={"kind": "unclassified"}, isMeta=True)) == []
+    assert parsed(queued("ls", commandMode="bash")) == []
+
+
+def test_other_attachments_stay_out_of_the_feed() -> None:
+    """Reminders, file snapshots and mode changes are Claude Code's bookkeeping."""
+    for kind in ("total_tokens_reminder", "edited_text_file", "plan_mode", "date_change"):
+        record = {"type": "attachment", "uuid": "a", "attachment": {"type": kind}}
+        assert CLAUDE.parse_transcript_record(record) == []

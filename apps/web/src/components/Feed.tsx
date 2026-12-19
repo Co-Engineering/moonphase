@@ -10,7 +10,13 @@ import {
   type TodoItem,
 } from '../lib/api'
 import { copyText } from '../lib/clipboard'
-import { answersByCall, diffForQuestion, isChosen, planPreview } from '../lib/feedContent'
+import {
+  answersByCall,
+  diffForQuestion,
+  isChosen,
+  lastAsked,
+  planPreview,
+} from '../lib/feedContent'
 import { Markdown } from './Markdown'
 
 // Mirrors the backend's own limit (feed.py's and terminal.py's
@@ -496,8 +502,8 @@ export function Feed({
 
   // An edit awaiting approval: show its diff with the question, so the answer
   // is made on the change rather than on a file name. Only when the question
-  // names that edit's file (see `diffForQuestion`): under any other question
-  // the newest diff is an unrelated one, already applied.
+  // is about that edit (see `diffForQuestion`): under any other question the
+  // newest diff is an unrelated one, already applied.
   // Not under a list picked by highlight (folder trust and the like): those
   // are never about an edit.
   const pendingDiff =
@@ -532,14 +538,9 @@ export function Feed({
   // What you last asked for, pinned above the scroll so it survives being
   // buried under everything the agent did in response — the terminal has no
   // equivalent (there's nothing to pin above a real PTY), which is exactly
-  // why this exists here instead. Slash commands, harness notes and
-  // compactions arrive as kinds of their own rather than `user`, so none of
-  // them takes this over; neither does the prompt a sub-agent was started
-  // with.
-  const lastUserMessage = useMemo(
-    () => [...events].reverse().find((e) => e.kind === 'user' && !e.sidechain),
-    [events],
-  )
+  // why this exists here instead. Harness notes, compactions and commands
+  // that only change a setting never take it over (see `lastAsked`).
+  const lastUserMessage = useMemo(() => lastAsked(events), [events])
   const scrollToEvent = useCallback((id: string) => {
     document.getElementById(`feed-event-${id}`)?.scrollIntoView({ block: 'start' })
   }, [])

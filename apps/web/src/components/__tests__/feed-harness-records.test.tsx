@@ -104,6 +104,24 @@ describe('the "last asked" bar', () => {
     expect(pinned?.textContent).toContain('add a health endpoint')
   })
 
+  it('moves to a command that carries a request once the agent works on it', async () => {
+    // `/goal …` is asked like a command but is a request all the same, and
+    // the agent can work on it for hours.
+    vi.stubGlobal('fetch', vi.fn(async () => emptyPage()))
+    vi.stubGlobal('WebSocket', StubSocket)
+    render(<Feed projectId="p1" session="s1" running />)
+
+    pushPage(await nextSocket(), [
+      ev('u1', 'user', 'add a health endpoint'),
+      ev('c1', 'command', '/goal close every fixed issue'),
+      ev('t1', 'tool', 'gh issue list', { tool: 'Bash' }),
+    ])
+
+    await screen.findByText('gh issue list')
+    const pinned = document.querySelector('.feed-pinned-ask')
+    expect(pinned?.textContent).toContain('/goal close every fixed issue')
+  })
+
   it('does not appear when the only things in the feed are commands', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => emptyPage()))
     vi.stubGlobal('WebSocket', StubSocket)
