@@ -126,8 +126,14 @@ export function rulesInto(doc: Doc, rules: Rule[]): Doc {
 
 // --- settings.json -----------------------------------------------------------
 
+// "Not set" and "Ask each time" are different choices. The same form edits
+// someone's own settings, a project's and a session's, and a session runs in
+// the strictest mode any of them sets. Leaving the key out has no say in
+// that, so a project could not make its sessions ask over someone's own
+// bypass; writing `default` does.
 const MODES = [
-  { value: '', label: 'Ask each time (default)' },
+  { value: '', label: 'Not set (ask each time, unless another scope chooses)' },
+  { value: 'default', label: 'Ask each time' },
   { value: 'acceptEdits', label: 'Accept file edits automatically' },
   { value: 'plan', label: 'Plan mode — read only until you approve' },
   { value: 'bypassPermissions', label: 'Bypass all permission prompts' },
@@ -154,6 +160,13 @@ export function SettingsEditor({ value, onChange }: SettingsProps) {
     }
   }, [value])
   const permissions = (doc.permissions ?? {}) as Doc
+  const mode = typeof permissions.defaultMode === 'string' ? permissions.defaultMode : ''
+  const usageLimit =
+    doc.autoContinueAtUsageLimit === true
+      ? 'on'
+      : doc.autoContinueAtUsageLimit === false
+        ? 'off'
+        : ''
 
   const update = (next: Doc) => {
     const serialized = serializeDoc(next)
@@ -195,16 +208,26 @@ export function SettingsEditor({ value, onChange }: SettingsProps) {
       <label>
         <span>When Claude wants to do something</span>
         <select
-          value={(permissions.defaultMode as string) ?? ''}
+          value={mode}
           onChange={(event) => setPermission('defaultMode', event.target.value)}
         >
-          {MODES.map((mode) => (
-            <option key={mode.value} value={mode.value}>
-              {mode.label}
+          {MODES.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
             </option>
           ))}
+          {/* A mode set as JSON that the list does not offer, such as
+              dontAsk or auto. Shown as itself: otherwise the select would
+              fall back to the first option and claim nothing was set. */}
+          {!MODES.some((option) => option.value === mode) && (
+            <option value={mode}>{mode}</option>
+          )}
         </select>
       </label>
+      <p className="muted small">
+        A session runs in the strictest mode set across your own settings, its
+        project’s and its own, so “Not set” takes whatever the others choose.
+      </p>
       {permissions.defaultMode === 'bypassPermissions' && (
         <p className="warn-note">
           Every tool runs without asking, including commands that delete files or
@@ -246,29 +269,36 @@ export function SettingsEditor({ value, onChange }: SettingsProps) {
       </label>
 
       <h4>Usage limits</h4>
-      <label className="check">
-        <input
-          type="checkbox"
-          // Claude Code's own default is on, so a file without the key shows
-          // it ticked.
-          checked={doc.autoContinueAtUsageLimit !== false}
+      <label>
+        <span>When a usage limit stops Claude</span>
+        {/* Three choices rather than a checkbox. This form edits a project
+            or a session without seeing the scopes around it, and a box
+            without the key would show ticked over a project that turned it
+            off. "Not set" says that honestly; on and off are each written
+            out, so a session can turn it back on over its project. */}
+        <select
+          value={usageLimit}
           onChange={(event) =>
             update({
               ...doc,
-              // Written both ways, unlike the Co-Authored-By line below: the
-              // same form edits the project and session layers, and a session
-              // that wants this on has to be able to say so over a project
-              // that turned it off. Leaving the key out would only inherit.
-              autoContinueAtUsageLimit: event.target.checked,
+              autoContinueAtUsageLimit:
+                event.target.value === 'on'
+                  ? true
+                  : event.target.value === 'off'
+                    ? false
+                    : undefined,
             })
           }
-        />
-        <span>When a usage limit stops Claude, wait for it to reset and carry on</span>
+        >
+          <option value="">Not set (wait and carry on, unless another scope says otherwise)</option>
+          <option value="on">Wait for the limit to reset, then carry on</option>
+          <option value="off">Stop, and offer the wait as a choice</option>
+        </select>
       </label>
       <p className="muted small">
-        Claude Code’s own setting, which is on unless turned off. It only applies when
-        signed in with a Claude subscription. Off, Claude stops at the limit and
-        offers the wait as a choice instead.
+        Claude Code’s own <code>autoContinueAtUsageLimit</code>, which is on unless
+        something turns it off. It only applies when signed in with a Claude
+        subscription. The most specific scope that sets it wins.
       </p>
 
       <h4>Housekeeping</h4>

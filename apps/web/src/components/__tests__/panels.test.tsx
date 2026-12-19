@@ -212,14 +212,11 @@ describe('SettingsEditor', () => {
     expect(screen.getByText(/without asking/)).toBeTruthy()
   })
 
-  // Claude Code waits out a usage limit unless told not to, so an empty file
-  // shows the box ticked. Each change is written as true or false rather than
-  // by removing the key: the same form edits a project or a session, where
-  // leaving it out would inherit an "off" from the scope above.
-  it('turns waiting out a usage limit off and back on, writing the choice each time', () => {
+  /** A SettingsEditor that keeps what it writes, as the real screens do. */
+  function editing(initial: string | null) {
     const written: (string | null)[] = []
     function Harness() {
-      const [value, setValue] = useState<string | null>('{"model":"claude-opus-5"}')
+      const [value, setValue] = useState<string | null>(initial)
       return (
         <SettingsEditor
           value={value}
@@ -231,29 +228,68 @@ describe('SettingsEditor', () => {
       )
     }
     render(<Harness />)
-    const box = screen.getByRole('checkbox', { name: /usage limit stops Claude/ })
-    expect((box as HTMLInputElement).checked).toBe(true)
+    return { last: () => JSON.parse(written.at(-1) as string) as unknown, written }
+  }
 
-    fireEvent.click(box)
-    expect(JSON.parse(written.at(-1) as string)).toEqual({
-      model: 'claude-opus-5',
-      autoContinueAtUsageLimit: false,
-    })
+  const modeSelect = () =>
+    screen.getByRole('combobox', { name: /When Claude wants to do something/ }) as HTMLSelectElement
+  const usageSelect = () =>
+    screen.getByRole('combobox', { name: /usage limit stops Claude/ }) as HTMLSelectElement
 
-    fireEvent.click(screen.getByRole('checkbox', { name: /usage limit stops Claude/ }))
-    expect(JSON.parse(written.at(-1) as string)).toEqual({
-      model: 'claude-opus-5',
-      autoContinueAtUsageLimit: true,
-    })
+  // A session runs in the strictest mode any scope sets, and a scope that
+  // leaves the key out has no say. So "ask each time" has to be something the
+  // form can write, or a project could never make its sessions ask over
+  // someone's own bypass, while the dialog claimed they did.
+  it('writes "ask each time" as a mode of its own, apart from leaving it unset', () => {
+    const { last, written } = editing('{"model":"claude-opus-5"}')
+    expect(modeSelect().value).toBe('')
+    expect(modeSelect().options[modeSelect().selectedIndex].text).toMatch(/^Not set/)
+
+    fireEvent.change(modeSelect(), { target: { value: 'default' } })
+    expect(last()).toEqual({ model: 'claude-opus-5', permissions: { defaultMode: 'default' } })
+    expect(modeSelect().value).toBe('default')
+
+    fireEvent.change(modeSelect(), { target: { value: '' } })
+    expect(last()).toEqual({ model: 'claude-opus-5' })
+    expect(written).toHaveLength(2)
+  })
+
+  it('shows a mode set as JSON that the list does not offer, rather than "Not set"', () => {
+    render(<SettingsEditor value={'{"permissions":{"defaultMode":"dontAsk"}}'} onChange={vi.fn()} />)
+
+    expect(modeSelect().value).toBe('dontAsk')
+    expect(modeSelect().options[modeSelect().selectedIndex].text).toBe('dontAsk')
+  })
+
+  // The same form edits a project or a session without seeing the scopes
+  // around it. A checkbox ticked for "no key" showed on over a project that
+  // had turned it off, so the choice says "Not set" instead, and on and off
+  // are each written out so a session can turn it back on over its project.
+  it('leaves waiting out a usage limit unset until it is chosen, then writes each choice', () => {
+    const { last } = editing('{"model":"claude-opus-5"}')
+    expect(usageSelect().value).toBe('')
+
+    fireEvent.change(usageSelect(), { target: { value: 'off' } })
+    expect(last()).toEqual({ model: 'claude-opus-5', autoContinueAtUsageLimit: false })
+
+    fireEvent.change(usageSelect(), { target: { value: 'on' } })
+    expect(last()).toEqual({ model: 'claude-opus-5', autoContinueAtUsageLimit: true })
+
+    fireEvent.change(usageSelect(), { target: { value: '' } })
+    expect(last()).toEqual({ model: 'claude-opus-5' })
     // The form shows it, so it is not listed among the keys it cannot edit.
     expect(screen.queryByText(/kept as-is/)).toBeNull()
   })
 
-  it('shows a usage-limit setting that was turned off as unticked', () => {
-    render(<SettingsEditor value={'{"autoContinueAtUsageLimit":false}'} onChange={vi.fn()} />)
+  it('shows a saved usage-limit choice as the one that was saved', () => {
+    const { unmount } = render(
+      <SettingsEditor value={'{"autoContinueAtUsageLimit":false}'} onChange={vi.fn()} />,
+    )
+    expect(usageSelect().value).toBe('off')
+    unmount()
 
-    const box = screen.getByRole('checkbox', { name: /usage limit stops Claude/ })
-    expect((box as HTMLInputElement).checked).toBe(false)
+    render(<SettingsEditor value={'{"autoContinueAtUsageLimit":true}'} onChange={vi.fn()} />)
+    expect(usageSelect().value).toBe('on')
   })
 })
 

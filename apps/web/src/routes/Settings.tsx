@@ -1212,7 +1212,9 @@ function ContinueAfterRestart({
             conversation reopened, and then wait for you. With this on, a session that
             was working when the server went down is told to carry on once Claude is
             ready, and asked to check first whether the step it was in the middle of
-            already happened, so that a push or a migration is not done twice.
+            already happened, so that a push or a migration is not done twice. Not if
+            it stopped more than half an hour before, or if someone is already back
+            at it.
           </span>
         </span>
       </label>

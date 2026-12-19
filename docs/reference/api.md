@@ -173,6 +173,7 @@ preview work against an instance running somewhere else — see
 | Method | Path | Purpose |
 | ------ | ---- | ------- |
 | `GET`, `PUT` | `/api/profile` | Claude settings, MCP, CLAUDE.md, skills, env vars, git identity |
+| `PUT` | `/api/profile/continue-after-restart` | `{"enabled": true}` to have a Claude Code session cut off by a server restart told to carry on |
 | `POST` | `/api/profile/harness/api-key` | Store an API key. `harness` in the body says which agent it is for |
 | `POST` | `/api/profile/harness/login/start` | Begin subscription sign-in for the body's `harness`. `label` adds an account, `account_id` signs one in again; neither replaces the default |
 | `GET` | `/api/profile/harness/login/{session_id}` | Poll it |

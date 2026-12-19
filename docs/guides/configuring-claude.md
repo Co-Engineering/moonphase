@@ -47,7 +47,10 @@ A rule with no pattern covers the whole tool; a pattern narrows it.
 The default mode — what happens when Claude wants to do something you have no rule for —
 is a dropdown:
 
-- **Ask each time** (the default)
+- **Not set** — this scope has no say; Claude asks each time unless another scope
+  chooses a mode
+- **Ask each time** — written out as `default`, so it counts against a less strict mode
+  set elsewhere
 - **Accept file edits automatically**
 - **Plan mode** — read-only until you approve
 - **Bypass all permission prompts**
@@ -55,8 +58,17 @@ is a dropdown:
 When more than one scope sets a mode, the strictest wins, whichever scope it came from.
 From strictest to least strict: `dontAsk` (only what the rules allow, never asks),
 plan, ask each time, accept file edits, `auto`, bypass. A project in plan mode stays in
-plan mode in every session, even one whose own settings say bypass. The two modes the
-dropdown does not offer can still be set with **Edit as JSON**.
+plan mode in every session, even one whose own settings say bypass, and a project set to
+**Ask each time** makes its sessions ask even for someone whose own settings say bypass.
+A scope left at **Not set** takes whatever the others choose. The two modes the dropdown
+does not offer can still be set with **Edit as JSON**, and the dropdown shows them by
+name.
+
+!!! note "Your own mode now reaches sessions with config of their own"
+    Before this release, a session whose project or session settings had anything in
+    them lost the mode from your own settings and asked each time. It now runs in the
+    strictest mode across all three, so a personal **Bypass** or **Accept file edits**
+    applies there too, unless the project or session asks for something stricter.
 
 !!! warning "Bypass means bypass"
     Every tool runs without asking, including commands that delete files or reach the
@@ -65,15 +77,17 @@ dropdown does not offer can still be set with **Edit as JSON**.
 
 ### Usage limits
 
-**When a usage limit stops Claude, wait for it to reset and carry on** is Claude Code's
-own `autoContinueAtUsageLimit` setting. Claude Code has it on unless it is turned off,
-so the box starts ticked. It only applies when signed in with a Claude subscription.
-Turned off, Claude stops at the limit and offers the wait as a choice instead.
+**When a usage limit stops Claude** sets Claude Code's own `autoContinueAtUsageLimit`.
+It only applies when signed in with a Claude subscription.
+
+- **Not set** — this scope has no say. Claude Code's own default is to wait, so with no
+  scope setting it, Claude waits for the limit to reset and carries on.
+- **Wait for the limit to reset, then carry on** — writes `true`.
+- **Stop, and offer the wait as a choice** — writes `false`.
 
 Like the rest of this form it can be set per organization, project or session, and the
-most specific scope that sets it wins. Unticking writes `false`, and ticking it again
-writes `true` rather than removing the key, so a session can turn it back on over a
-project that turned it off.
+most specific scope that sets it wins, so a session can turn it back on over a project
+that turned it off.
 
 ## After a server restart
 
@@ -92,6 +106,23 @@ It is off by default, and it is yours alone: it covers sessions that run on your
 account, in every project. A session gets this message at most once per restart, and
 not again if its server restarts within half an hour of the last one, in case the work
 itself is what keeps bringing it down.
+
+The message is only for work nobody else has picked up. It is not sent when:
+
+- the session was last seen working more than half an hour before it came back, since
+  your plans may have changed in the meantime;
+- Moonphase found the project's container stopped and recorded the project as stopped.
+  It comes back only when someone presses **Start**, maybe much later and maybe not
+  you, so that person decides what happens next;
+- someone restarted, resumed or switched the account of the session before the message
+  went;
+- a question came up on screen first, such as how to reopen a long conversation, or
+  anything is typed into Claude's input box, or the conversation moves on before the
+  message goes. Moonphase waits until two looks about twenty seconds apart find the
+  same screen with an empty input box, and looks once more right before typing.
+
+In each of these cases the session is still brought back with its conversation reopened.
+It just waits for you.
 
 ## MCP servers
 

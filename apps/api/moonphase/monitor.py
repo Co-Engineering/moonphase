@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
 import re
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -96,6 +98,13 @@ CONTINUE_PROMPT = (
 # what happens next.
 CONTINUE_READY_SECONDS = 600.0
 
+# How recently a session must have been seen working for being brought back
+# to count as picking up where it stopped. A server that comes back hours or
+# days later finds a person who may have done that work by other means, or
+# dropped it, and an agent that resumed it unattended would be acting on a
+# plan nobody holds any more.
+CONTINUE_LOST_WITHIN_SECONDS = 1800.0
+
 # The shortest time between two "carry on"s to one session. A restart soon
 # after the last one may be the work itself bringing the container down (a
 # build that runs it out of memory, say), and carrying on would do it again.
@@ -132,6 +141,23 @@ HARNESS_ASK_SECONDS = 3600
 _PROJECT_VOLUME_RE = re.compile(r"^mp-.+-[0-9a-f]{8}-(workspace|home)$")
 
 
+@dataclass
+class _PendingContinue:
+    """A "carry on" owed to a session the monitor brought back, until it is sent."""
+
+    # When to stop waiting for the session to be ready for it (monotonic).
+    deadline: float
+    # The row's `started_at` when the monitor brought it back. Every start a
+    # person makes (Resume, Restart, a switch of account) moves it, and the
+    # monitor's own resume never does, so a change means the session is now
+    # one someone else started and the message is not owed to it.
+    started_at: Any
+    # A digest of the conversation above the input box, from the first sweep
+    # that found the box empty. The message goes only to the same screen a
+    # sweep later: anything new above the box is a turn nobody here started.
+    conversation: str | None = None
+
+
 class SessionMonitor:
     def __init__(self) -> None:
         self._task: asyncio.Task[None] | None = None
@@ -150,15 +176,15 @@ class SessionMonitor:
         # When we last tried to bring a container's sessions back, so a
         # container that cannot resume is not retried every sweep.
         self._resume_attempted: dict[str, float] = {}
-        # Sessions that were working when they went missing. Held here as well
-        # as read from the row, because a sweep that finds the container down
-        # records its sessions as stopped, and by the time the container is
-        # back that is all the database says.
-        self._lost_while_working: set[str] = set()
+        # Sessions that were working when their pane went missing, with when
+        # (monotonic). Held here as well as read from the row, because the
+        # sweep that finds the pane gone records the session as stopped, and
+        # by the time a later sweep brings it back that is all the database
+        # says.
+        self._lost_while_working: dict[str, float] = {}
         # Sessions brought back after a restart that are to be told to carry
-        # on once their input box shows, each with when to stop waiting; and
-        # when each session was last told.
-        self._continue_pending: dict[str, float] = {}
+        # on once they are ready for it; and when each session was last told.
+        self._continue_pending: dict[str, _PendingContinue] = {}
         self._continued_at: dict[str, float] = {}
         # When each server's disk/CPU/memory was last read, and when it was
         # last swept for orphaned volumes — both keyed by server id.
@@ -244,6 +270,7 @@ class SessionMonitor:
         """
         async with service_session() as conn:
             rows = await _running_projects(conn)
+        self._forget_stale_continues()
 
         groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
         for row in rows:
@@ -305,7 +332,12 @@ class SessionMonitor:
                 ),
             )
             for row in group:
-                self._remember_if_working(row)
+                # Not remembered as working, unlike a pane gone missing below.
+                # The project is recorded as stopped now and comes back only
+                # when a person starts it, which may be days from now and need
+                # not be this session's owner. Whoever it is will be there to
+                # say what happens next.
+                self._forget_continue(str(row["session_id"]))
                 await self._settle(row, activity.Snapshot(
                     state=ActivityState.STOPPED, digest=""
                 ))
@@ -372,9 +404,11 @@ class SessionMonitor:
             session_key = str(row["session_id"])
             # Back, whether resumed above or by a person, so whatever it was
             # doing when it went missing no longer applies.
-            self._lost_while_working.discard(session_key)
+            self._lost_while_working.pop(session_key, None)
             if session_key in self._continue_pending:
-                await self._continue_when_ready(conn_ssh, container, row, pane)
+                await self._continue_when_ready(
+                    conn_ssh, container, row, pane, harness.activity_signals()
+                )
             # `setdefault`, not `get`. The clock that measures "how long has
             # this pane been still" used to be started only when the pane
             # changed, so a session that stopped changing never accumulated any
@@ -473,25 +507,49 @@ class SessionMonitor:
 
     def _remember_if_working(self, row: dict[str, Any]) -> None:
         if row.get("activity") == ActivityState.WORKING:
-            self._lost_while_working.add(str(row["session_id"]))
+            self._lost_while_working.setdefault(str(row["session_id"]), time.monotonic())
+
+    def _forget_continue(self, key: str) -> None:
+        self._lost_while_working.pop(key, None)
+        self._continue_pending.pop(key, None)
+
+    def _forget_stale_continues(self) -> None:
+        """Drop what no longer applies to any session, so none of it piles up.
+
+        A session that is stopped or deleted while a "carry on" is pending
+        never comes round again to have its entry cleared by the sweep.
+        """
+        now = time.monotonic()
+        for key in [k for k, p in self._continue_pending.items() if now > p.deadline]:
+            del self._continue_pending[key]
+        for key in [
+            k for k, at in self._lost_while_working.items()
+            if now - at > CONTINUE_LOST_WITHIN_SECONDS
+        ]:
+            del self._lost_while_working[key]
+        for key in [
+            k for k, at in self._continued_at.items() if now - at > CONTINUE_AGAIN_SECONDS
+        ]:
+            del self._continued_at[key]
 
     def _arrange_continue(self, row: dict[str, Any], profile: Any) -> None:
         """Decide whether a session just brought back should be told to carry on.
 
         Only for a person who turned it on, and only a session that was
-        working when it went missing: one that had finished, or was waiting
-        on a question, has nothing to carry on with. Claude Code only for
-        now, the harness the setting sits with; the others' resume is either
-        missing or not yet checked against what they show when they are back.
+        working when it went missing, and not long ago: one that had finished,
+        or was waiting on a question, has nothing to carry on with, and one
+        that stopped long ago belongs to plans that may have changed since.
+        Claude Code only for now, the harness the setting sits with; the
+        others' resume is either missing or not yet checked against what they
+        show when they are back.
         """
         key = str(row["session_id"])
-        was_working = (
-            row.get("activity") == ActivityState.WORKING or key in self._lost_while_working
-        )
-        self._lost_while_working.discard(key)
-        if not was_working or not getattr(profile, "continue_after_restart", False):
+        lost_at = self._lost_while_working.pop(key, None)
+        if not getattr(profile, "continue_after_restart", False):
             return
         if str(row["harness"]) != HarnessKind.CLAUDE_CODE:
+            return
+        if not _working_lately(row, lost_at):
             return
         last = self._continued_at.get(key)
         if last is not None and time.monotonic() - last < CONTINUE_AGAIN_SECONDS:
@@ -501,44 +559,90 @@ class SessionMonitor:
                 row["tmux_session"],
             )
             return
-        self._continue_pending[key] = time.monotonic() + CONTINUE_READY_SECONDS
+        self._continue_pending[key] = _PendingContinue(
+            deadline=time.monotonic() + CONTINUE_READY_SECONDS,
+            started_at=row.get("started_at"),
+        )
 
     async def _continue_when_ready(
-        self, conn_ssh: Any, container: str, row: dict[str, Any], pane: str
+        self,
+        conn_ssh: Any,
+        container: str,
+        row: dict[str, Any],
+        pane: str,
+        signals: activity.ActivitySignals,
     ) -> None:
         """Send the one "carry on" a resumed session is owed, once it can take it.
 
         `--continue` takes a few seconds to reopen the conversation, so this
-        waits for a sweep that finds the input box showing. Anything typed
-        sooner, or over a question on screen, would answer that instead.
+        waits for a sweep that finds the input box showing, empty, and then
+        for one more that finds the same screen. Anything typed sooner, or
+        over a question on screen, would answer that instead.
+
+        Every sign that a person is there gives the message up rather than
+        delaying it: they can say what happens next themselves, and a "carry
+        on" landing after their own instruction would contradict it.
         """
         key = str(row["session_id"])
-        deadline = self._continue_pending.get(key)
-        if deadline is None:
+        pending = self._continue_pending.get(key)
+        if pending is None:
             return
-        if time.monotonic() > deadline:
+        name = str(row["tmux_session"])
+
+        def give_up(reason: str) -> None:
             del self._continue_pending[key]
-            log.info(
-                "monitor: %s did not reach its input box after the restart; "
-                "not telling it to carry on",
-                row["tmux_session"],
-            )
+            log.info("monitor: not telling %s to carry on, since %s", name, reason)
+
+        if time.monotonic() > pending.deadline:
+            give_up("it did not reach its input box in time")
             return
-        if not activity.ready_for_input(pane):
+        if row.get("started_at") != pending.started_at:
+            give_up("someone has started it again since")
             return
+        box = activity.input_box(pane)
+        if box is None:
+            if activity.question_showing(pane, signals):
+                give_up("a question came up, and whoever answers it is there")
+            elif pending.conversation is not None:
+                give_up("its input box gave way to something else")
+            return
+        if box.typed:
+            # Ghost text Claude Code draws in an empty box would land here
+            # too. That costs the message, never a wrong one.
+            give_up("something is typed in its input box")
+            return
+        conversation = hashlib.sha256(box.above.encode()).hexdigest()
+        if pending.conversation is None:
+            pending.conversation = conversation
+            return
+        if conversation != pending.conversation:
+            give_up("its conversation has moved on since it came back")
+            return
+        # The pane was read at the start of this container's turn in the
+        # sweep, and resuming its other sessions or reading their usage since
+        # can take a while. One more look right before typing, so someone who
+        # began typing in between is not typed over.
+        pane = await sessions.capture_pane(conn_ssh, container, session=name, lines=80)
+        if not pane.strip():
+            return  # not read this time; the next sweep looks again
+        latest = activity.input_box(pane)
+        if (
+            latest is None
+            or latest.typed
+            or hashlib.sha256(latest.above.encode()).hexdigest() != conversation
+        ):
+            give_up("its screen changed just before the message was due")
+            return
+
         # Forgotten before sending rather than after, so a send that fails
         # part way is not repeated: one message at most, never two.
         del self._continue_pending[key]
         self._continued_at[key] = time.monotonic()
         try:
-            await sessions.send_keys(
-                conn_ssh, container, CONTINUE_PROMPT, session=str(row["tmux_session"])
-            )
-            log.info("monitor: told %s to carry on after the restart", row["tmux_session"])
+            await sessions.send_keys(conn_ssh, container, CONTINUE_PROMPT, session=name)
+            log.info("monitor: told %s to carry on after the restart", name)
         except Exception as exc:  # noqa: BLE001 — the sweep goes on either way
-            log.info(
-                "monitor: could not tell %s to carry on: %s", row["tmux_session"], exc
-            )
+            log.info("monitor: could not tell %s to carry on: %s", name, exc)
 
     async def _collect_usage(
         self, conn_ssh: Any, container: str, group: list[dict[str, Any]]
@@ -1122,6 +1226,27 @@ class SessionMonitor:
             log.info("pruned %d dead push subscriptions", len(dead))
 
 
+def _working_lately(row: dict[str, Any], lost_at: float | None) -> bool:
+    """Whether a session was working when it went missing, and not long ago.
+
+    `lost_at` is when this process saw its pane go (monotonic), if it did.
+    Otherwise the row is all there is, as after the API itself restarted, and
+    `checked_at` is the last sweep that confirmed the state it records. A
+    server that could not be reached in between leaves both alone, so the age
+    counts from the last time anyone knew what the agent was doing.
+    """
+    if lost_at is not None:
+        return time.monotonic() - lost_at <= CONTINUE_LOST_WITHIN_SECONDS
+    if row.get("activity") != ActivityState.WORKING:
+        return False
+    seen = row.get("checked_at")
+    if not isinstance(seen, datetime):
+        return False
+    if seen.tzinfo is None:
+        seen = seen.replace(tzinfo=UTC)
+    return (datetime.now(UTC) - seen).total_seconds() <= CONTINUE_LOST_WITHIN_SECONDS
+
+
 # ---------------------------------------------------------------------------
 # Queries used only by the monitor, which has no caller and so no RLS context.
 # ---------------------------------------------------------------------------
@@ -1141,7 +1266,8 @@ async def _running_projects(conn: Any) -> list[dict[str, Any]]:
                    s.harness_credential_id as session_account_id,
                    s.home_dir, s.workdir,
                    s.transcript_path, s.usage_cursors,
-                   s.activity, s.pane_digest, s.notified_state
+                   s.activity, s.pane_digest, s.notified_state,
+                   s.started_at, s.checked_at
             from projects p
             join project_sessions s on s.project_id = p.id
             join servers v on v.id = p.server_id
