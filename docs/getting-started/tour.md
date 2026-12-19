@@ -40,7 +40,9 @@ Click a **project** rather than a session and you get its session list, with
 **New session** to add another and **close** to remove one. Several sessions in
 one project is the ordinary way to work: each gets its own home, its own git
 worktree and its own branch, so one can refactor while another chases a bug.
-Closing one keeps its branch.
+Closing one asks first and keeps its branch, and what it had not committed goes
+into a hidden snapshot that comes back if you open a session with the same name
+again — see [sessions](../concepts/sessions.md).
 
 Each project runs one harness, chosen when it is created: Claude Code, or
 [Antigravity](../guides/antigravity.md) once it is connected.
@@ -122,4 +124,6 @@ on how you pay: a subscription gets its limit window, an API key gets the bill.
 The **Share** button on a server or a project. Give someone access by email — the grant
 waits for them if they have not signed up yet.
 
-Sharing a project never shares the account behind it. [Guide →](../guides/sharing.md)
+Moonphase never starts your session on someone else's account, but everyone in a project
+shares one container and can reach each other's sessions, so share with people you trust.
+[Guide →](../guides/sharing.md)

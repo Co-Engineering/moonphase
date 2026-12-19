@@ -18,7 +18,18 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 
-from .. import activity, changes, checkpoints, digest, queries, runtime, search, sessions, ssh
+from .. import (
+    activity,
+    changes,
+    checkpoints,
+    digest,
+    queries,
+    runtime,
+    search,
+    sessions,
+    ssh,
+    workspaces,
+)
 from .. import harness as harness_registry
 from ..auth import Principal, current_principal
 from ..db import user_session
@@ -111,13 +122,7 @@ async def attention(
                         parsed.question if parsed else str(row.get("activity_detail") or "")
                     ),
                     prompt=(
-                        PromptOut.model_validate(
-                            {
-                                "question": parsed.question,
-                                "options": parsed.options,
-                                "terminal_only": parsed.terminal_only,
-                            }
-                        )
+                        PromptOut.model_validate(parsed.to_dict())
                         if parsed
                         else None
                     ),
@@ -143,9 +148,16 @@ async def attention(
 async def session_changes(
     project_id: UUID,
     name: str,
+    since: str | None = Query(default=None, max_length=64),
     principal: Principal = Depends(current_principal),
 ) -> ChangesOut:
-    """What this session has done to the code, committed or not."""
+    """What this session has done to the code, committed or not.
+
+    `since` is the `version` the client already has. The worktree is read
+    either way, but when nothing has changed the answer is a marker rather than
+    the same patch again: polled every fifteen seconds, that patch can be most
+    of a phone's data for the hour the agent sits idle.
+    """
     try:
         ctx = await runtime.load_project_context(
             principal.claims, project_id, require=CAN_OBSERVE
@@ -169,20 +181,29 @@ async def session_changes(
     except SSHError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+    version = found.fingerprint()
+    if since == version:
+        return ChangesOut(version=version, unchanged=True)
     return ChangesOut(
         branch=found.branch,
         base=found.base,
         added=found.added,
         removed=found.removed,
         truncated=found.truncated,
+        untracked_capped=found.untracked_capped,
         detail=found.detail,
         patch=found.patch,
         files=[
             ChangedFileOut(
-                path=f.path, added=f.added, removed=f.removed, status=f.status
+                path=f.path,
+                added=f.added,
+                removed=f.removed,
+                status=f.status,
+                previous_path=f.previous_path,
             )
             for f in found.files
         ],
+        version=version,
     )
 
 
@@ -267,6 +288,8 @@ async def answer_from_anywhere(
     keys = str(payload.get("key") or "").strip()
     if not keys:
         raise HTTPException(status_code=422, detail="Nothing to send.")
+    label = payload.get("label")
+    label = str(label)[:400] if label is not None else None
 
     session_name = sessions.sanitise_name(name)
     async with user_session(principal.claims) as conn:
@@ -290,6 +313,7 @@ async def answer_from_anywhere(
             harness_registry.get(session_harness),
             keys,
             session=session_name,
+            label=label,
         )
     except activity.NeedsTerminal as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
@@ -371,15 +395,16 @@ async def save_checkpoint(
         principal.claims, ctx.project, session_harness, session_name
     )
     try:
-        ok, detail = await checkpoints.save(
-            conn_ssh,
-            ctx.container,
-            space.workdir,
-            label,
-            author_name=workspace_profile.git_user_name or (principal.email or "Moonphase"),
-            author_email=workspace_profile.git_user_email
-            or (principal.email or "moonphase@localhost"),
-        )
+        async with workspaces.worktree_lock(ctx.container, space.workdir):
+            ok, detail = await checkpoints.save(
+                conn_ssh,
+                ctx.container,
+                space.workdir,
+                label,
+                author_name=workspace_profile.git_user_name or (principal.email or "Moonphase"),
+                author_email=workspace_profile.git_user_email
+                or (principal.email or "moonphase@localhost"),
+            )
     except SSHError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     if not ok:
@@ -396,15 +421,32 @@ async def restore_checkpoint(
     name: str,
     checkpoint: str,
     principal: Principal = Depends(current_principal),
+    force: bool = False,
 ) -> CheckpointsOut:
     """Put the files back to a save point.
 
     Nothing is destroyed: the current state is saved as its own point first, so
     the undo has an undo.
+
+    Refused with 409 while the agent is working, unless `force`. Its next write
+    would land on top of the files being put back, or between the "Before going
+    back" save and the restore, and then neither point is what it says it is.
     """
     ctx, space, session_name, row = await _own_session(principal, project_id, name)
     if not checkpoint.isalnum() or len(checkpoint) < 7:
         raise HTTPException(status_code=422, detail="That is not a save point.")
+    if not force and str(row.get("activity")) == activity.ActivityState.WORKING:
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "code": "agent_working",
+                "message": (
+                    "The agent is working in this session right now, and going back "
+                    "would change files underneath it. Wait until it stops, or go "
+                    "back anyway."
+                ),
+            },
+        )
 
     conn_ssh = await ssh.pool.get(ctx.target)
     board = await checkpoints.board(conn_ssh, ctx.container, space.workdir)
@@ -417,16 +459,17 @@ async def restore_checkpoint(
         principal.claims, ctx.project, session_harness, session_name
     )
     try:
-        ok, detail = await checkpoints.restore(
-            conn_ssh,
-            ctx.container,
-            space.workdir,
-            checkpoint,
-            f"Went back to: {target.label}",
-            author_name=workspace_profile.git_user_name or (principal.email or "Moonphase"),
-            author_email=workspace_profile.git_user_email
-            or (principal.email or "moonphase@localhost"),
-        )
+        async with workspaces.worktree_lock(ctx.container, space.workdir):
+            ok, detail = await checkpoints.restore(
+                conn_ssh,
+                ctx.container,
+                space.workdir,
+                checkpoint,
+                f"Went back to: {target.label}",
+                author_name=workspace_profile.git_user_name or (principal.email or "Moonphase"),
+                author_email=workspace_profile.git_user_email
+                or (principal.email or "moonphase@localhost"),
+            )
     except SSHError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
     if not ok:

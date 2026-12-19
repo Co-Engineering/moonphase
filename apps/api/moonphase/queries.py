@@ -12,6 +12,7 @@ Two conventions worth knowing before reading:
 
 from __future__ import annotations
 
+import hmac
 import json
 import re
 from typing import Any
@@ -1399,7 +1400,8 @@ async def get_profile(conn: AsyncConnection, org_id: UUID) -> dict[str, Any] | N
             select id, org_id, claude_settings_json, claude_md, mcp_json, skills_json,
                    env_vars, git_user_name, git_user_email,
                    antigravity_accept_terms, antigravity_trust_folders,
-                   antigravity_settings_json, created_at, updated_at
+                   antigravity_settings_json, continue_after_restart,
+                   created_at, updated_at
             from workspace_profiles
             where org_id = :org_id
             """
@@ -1442,7 +1444,8 @@ async def upsert_profile(
             returning id, org_id, claude_settings_json, claude_md, mcp_json, skills_json,
                       env_vars, git_user_name, git_user_email,
                       antigravity_accept_terms, antigravity_trust_folders,
-                      antigravity_settings_json, created_at, updated_at
+                      antigravity_settings_json, continue_after_restart,
+                      created_at, updated_at
             """
         ),
         {
@@ -1483,6 +1486,30 @@ async def set_antigravity_first_run(
             """
         ),
         {"org_id": org_id, "terms": accept_terms, "trust": trust_folders},
+    )
+    if result.first() is None:
+        raise PermissionError("Not allowed to edit this organization's profile.")
+
+
+async def set_continue_after_restart(
+    conn: AsyncConnection, org_id: UUID, *, enabled: bool
+) -> None:
+    """Whether to tell an agent cut off by a server restart to carry on.
+
+    Apart from `upsert_profile` for the same reason as the agy choices: that
+    writes everything on the settings screen, and this is saved on its own.
+    """
+    result = await conn.execute(
+        text(
+            """
+            insert into workspace_profiles (org_id, continue_after_restart)
+            values (:org_id, :enabled)
+            on conflict (org_id) do update set
+              continue_after_restart = excluded.continue_after_restart
+            returning id
+            """
+        ),
+        {"org_id": org_id, "enabled": enabled},
     )
     if result.first() is None:
         raise PermissionError("Not allowed to edit this organization's profile.")
@@ -1700,11 +1727,98 @@ async def list_own_push_subscriptions(conn: AsyncConnection) -> list[dict[str, A
     return [_row_to_dict(r) for r in result]
 
 
-async def has_push_subscription(conn: AsyncConnection) -> bool:
+async def has_push_subscription(conn: AsyncConnection, endpoint: str | None) -> bool:
+    """Whether the caller has subscribed the device with this endpoint.
+
+    Per device, not per person: answering "any device" told a second phone
+    it was already subscribed, so it offered only "Turn off" and could never
+    turn itself on. No endpoint means the browser holds no subscription, so
+    there is nothing of this device's to find.
+    """
+    if not endpoint:
+        return False
     result = await conn.execute(
-        text("select 1 from push_subscriptions where user_id = auth.uid() limit 1")
+        text(
+            "select 1 from push_subscriptions "
+            "where user_id = auth.uid() and endpoint = :e limit 1"
+        ),
+        {"e": endpoint},
     )
     return result.first() is not None
+
+
+def _same_push_secret(stored: str, offered: str) -> bool:
+    """Compare two auth secrets as bytes, whatever base64 flavour each is in.
+
+    Browsers hand out URL-safe base64 without padding, but nothing promises
+    every one does, and a mismatch in spelling alone must not refuse a real
+    renewal.
+    """
+
+    def norm(value: str) -> bytes:
+        return value.strip().rstrip("=").replace("+", "-").replace("/", "_").encode()
+
+    return hmac.compare_digest(norm(stored), norm(offered))
+
+
+async def renew_push_subscription_privileged(
+    conn: AsyncConnection,
+    *,
+    old_endpoint: str,
+    old_auth: str,
+    endpoint: str,
+    p256dh: str,
+    auth: str,
+    user_agent: str | None,
+) -> bool:
+    """Move a subscription the browser replaced onto its new endpoint.
+
+    Keeps whose it is: the new row belongs to the owner of the old one, and
+    nobody else's. False, and nothing changed, unless the old endpoint and its
+    auth secret both match a stored subscription, and the new endpoint is not
+    already someone else's.
+
+    That last check is the one RLS makes for /subscribe, and it does not apply
+    here (no sign-in, so a privileged connection). Without it, anyone could
+    subscribe a made-up endpoint, so knowing its secret, and then "renew" it
+    onto another person's real endpoint, taking that person's row over with
+    keys their phone cannot decrypt. Hence `where` on the conflict rather than
+    the plain upsert, and the old row removed only once the new one is in.
+    """
+    result = await conn.execute(
+        text("select user_id, auth from push_subscriptions where endpoint = :e"),
+        {"e": old_endpoint},
+    )
+    row = result.first()
+    if row is None or not _same_push_secret(row.auth, old_auth):
+        return False
+    claimed = await conn.execute(
+        text(
+            """
+            insert into push_subscriptions
+              (user_id, endpoint, p256dh, auth, user_agent)
+            values (cast(:user_id as uuid), :endpoint, :p256dh, :auth, :user_agent)
+            on conflict (endpoint) do update set
+              p256dh     = excluded.p256dh,
+              auth       = excluded.auth,
+              user_agent = excluded.user_agent
+            where push_subscriptions.user_id = excluded.user_id
+            returning 1
+            """
+        ),
+        {
+            "user_id": str(row.user_id),
+            "endpoint": endpoint,
+            "p256dh": p256dh,
+            "auth": auth,
+            "user_agent": user_agent,
+        },
+    )
+    if claimed.first() is None:
+        return False
+    if endpoint != old_endpoint:
+        await delete_push_subscription(conn, old_endpoint)
+    return True
 
 
 # ---------------------------------------------------------------------------

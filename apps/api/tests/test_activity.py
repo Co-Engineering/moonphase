@@ -18,7 +18,9 @@ from moonphase.activity import (
     ActivityState,
     agent_name,
     classify,
+    input_box,
     notification_for,
+    question_showing,
 )
 from moonphase.harness import available
 from moonphase.harness import get as get_harness
@@ -241,3 +243,84 @@ def test_the_question_itself_still_beats_the_agents_name() -> None:
         "api",
         get_harness("antigravity"),
     ) == ("api needs you", "Run this command?")
+
+
+# ---------------------------------------------------------------------------
+# Reading the input box
+#
+# What the monitor checks before it types into a session nobody asked it to
+# type into: that the box is what the screen shows, that nothing is in it,
+# and what the conversation above it says.
+# ---------------------------------------------------------------------------
+
+RULE = "─" * 60
+
+
+def _box(line: str, above: str = "⏺ Done.") -> str:
+    return f"{above}\n{RULE}\n{line}\n{RULE}\n  ? for shortcuts\n"
+
+
+def test_an_empty_input_box_has_nothing_typed_in_it() -> None:
+    """Newer releases draw ❯ where older ones drew >, with or without the
+    space after it."""
+    for line in ("❯", "❯ ", "❯ ", "> ", ">"):
+        box = input_box(_box(line))
+        assert box is not None, repr(line)
+        assert box.typed == "", repr(line)
+        assert box.above == "⏺ Done."
+
+
+def test_a_draft_in_the_input_box_is_read_back_without_the_prompt() -> None:
+    box = input_box(_box("❯ don't push yet"))
+
+    assert box is not None
+    assert box.typed == "don't push yet"
+
+
+def test_a_draft_over_several_lines_is_read_whole() -> None:
+    pane = f"⏺ Done.\n{RULE}\n❯ first line\n  second line\n{RULE}\n  ? for shortcuts\n"
+
+    box = input_box(pane)
+
+    assert box is not None
+    assert box.typed == "first line\n  second line"
+
+
+def test_a_question_in_place_of_the_box_is_no_input_box() -> None:
+    assert input_box(PERMISSION_PANE) is None
+    assert input_box(TRUST_PANE) is None
+    assert input_box(WORKING_PANE) is None
+
+
+def test_a_box_drawn_some_other_way_is_not_taken_for_an_empty_one() -> None:
+    """An older release's rounded box has no full-width rules to find. It is
+    read as no box at all, so nothing is typed into it, rather than as one
+    with nothing in it."""
+    assert input_box(IDLE_PANE) is None
+
+
+def test_a_question_for_a_person_is_seen_as_soon_as_it_shows() -> None:
+    """Before the pane has been still for any time, unlike `classify`: what
+    matters here is that somebody will have to answer it."""
+    assert question_showing(PERMISSION_PANE, CLAUDE)
+    assert question_showing(TRUST_PANE, CLAUDE)
+    assert not question_showing(WORKING_PANE, CLAUDE)
+
+
+def test_words_from_a_question_above_the_input_box_are_only_scrollback() -> None:
+    """The agent quoting "Do you want to …" is not a question on screen while
+    the box is right there under it."""
+    pane = _box("❯", above="⏺ It asked: Do you want to proceed?")
+
+    assert not question_showing(pane, CLAUDE)
+
+
+def test_the_title_names_the_session_as_well_as_the_project() -> None:
+    """With several sessions in one project, the project alone does not say
+    which one to open. The body is unchanged."""
+    assert notification_for(
+        ActivityState.WORKING, ActivityState.AWAITING_INPUT, None, "api", None, "fix-login"
+    ) == ("api · fix-login needs you", "Claude is waiting for an answer.")
+    assert notification_for(
+        ActivityState.WORKING, ActivityState.IDLE, None, "api", None, "fix-login"
+    ) == ("api · fix-login finished", "Claude stopped working.")

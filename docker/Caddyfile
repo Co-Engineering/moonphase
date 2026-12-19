@@ -28,6 +28,13 @@
 }
 
 (moonphase) {
+	# Compressed on the way out. A session's diff, a transcript page or the
+	# app's own scripts are text that shrinks several times over, and on a
+	# phone the difference is data and seconds. Caddy leaves alone what is
+	# already compressed, what is too small to gain from it and WebSocket
+	# upgrades, so the terminal and the feed are untouched.
+	encode zstd gzip
+
 	# GoTrue's own signup switch is an environment variable, so turning it off
 	# would mean restarting a container. Asking per request keeps the decision
 	# in the database, where the setup screen can change it.

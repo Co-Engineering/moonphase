@@ -83,6 +83,9 @@ class _World:
         self.removed: list[str] = []
         self.started = False
         self.state = "running"
+        # Names whose uncommitted work could not be saved, with why.
+        self.kept: dict[str, str] = {}
+        self.forced = False
 
 
 @pytest.fixture
@@ -108,8 +111,12 @@ def world(monkeypatch):
     async def live_tmux_sessions(conn, container):
         return set(w.live)
 
-    async def remove(conn, container, names):
-        w.removed.extend(names)
+    async def remove(conn, container, names, *, force=False):
+        w.forced = force
+        kept = {n: w.kept[n] for n in names if n in w.kept and not force}
+        gone = [n for n in names if n not in kept]
+        w.removed.extend(gone)
+        return leftovers.Removal(removed=gone, kept=kept, saved=[])
 
     async def claims(conn, project_id):
         return set(w.homes), set(w.names)
@@ -188,3 +195,33 @@ async def test_a_stopped_container_is_started_not_recreated(world) -> None:
     world.state = "exited"
     await projects.get_leftovers(uuid4(), PRINCIPAL)
     assert world.started
+
+
+@pytest.mark.asyncio
+async def test_clean_reports_what_it_kept_and_frees_only_what_went(world) -> None:
+    """A folder whose uncommitted work could not be saved stays, and the
+    person is told which and why rather than shown a total that is not true."""
+    world.directories = [_dir("big-work", 9_000), _dir("old", 1_000)]
+    world.kept = {"big-work": "4210 uncommitted files, 312.0 MB"}
+
+    out = await projects.clean_leftovers(
+        uuid4(), LeftoversCleanIn(names=["big-work", "old"]), PRINCIPAL
+    )
+
+    assert out.removed == ["old"]
+    assert out.freed_bytes == 1_000
+    assert [(k.name, k.reason) for k in out.kept] == [
+        ("big-work", "4210 uncommitted files, 312.0 MB")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_clean_passes_delete_anyway_through(world) -> None:
+    world.directories = [_dir("big-work", 9_000)]
+    world.kept = {"big-work": "too big"}
+
+    out = await projects.clean_leftovers(
+        uuid4(), LeftoversCleanIn(names=["big-work"], force=True), PRINCIPAL
+    )
+
+    assert world.forced and out.removed == ["big-work"] and out.kept == []

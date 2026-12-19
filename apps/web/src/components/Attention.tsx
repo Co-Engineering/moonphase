@@ -90,11 +90,11 @@ function Row({
   const options = found?.prompt?.options ?? []
   const terminalOnly = found?.prompt?.terminal_only ?? false
 
-  async function answer(key: string) {
+  async function answer(key: string, label?: string) {
     setBusy(true)
     setError(null)
     try {
-      await api.answerSession(session.project_id, session.tmux_session, key)
+      await api.answerSession(session.project_id, session.tmux_session, key, label)
       setSent(key)
       setReply('')
       onAnswered()
@@ -115,6 +115,9 @@ function Row({
       {/* The question itself, because "something is waiting" is not
           information you can act on without opening it. */}
       <p className="attention-question">{question ?? 'Waiting for input.'}</p>
+      {found?.prompt?.context && (
+        <pre className="feed-prompt-context">{found.prompt.context}</pre>
+      )}
 
       {found && (
         <>
@@ -136,7 +139,7 @@ function Row({
                   key={option.key}
                   className="answer-option"
                   disabled={busy}
-                  onClick={() => void answer(option.key)}
+                  onClick={() => void answer(option.key, option.label)}
                   title={option.label}
                 >
                   <span className="answer-key">{option.key}</span>

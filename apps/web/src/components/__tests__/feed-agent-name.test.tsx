@@ -1,7 +1,7 @@
-import { render, screen } from '@testing-library/react'
+import { act, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { Feed, FeedRow } from '../Feed'
-import { api, type FeedEvent, type FeedPage } from '../../lib/api'
+import type { FeedEvent } from '../../lib/api'
 
 // jsdom implements neither; the feed scrolls to the bottom on every batch.
 Element.prototype.scrollIntoView = vi.fn()
@@ -11,9 +11,22 @@ vi.mock('../../lib/supabase', () => ({
   client: () => ({ auth: {} }),
 }))
 
+const sockets: StubSocket[] = []
+
+class StubSocket {
+  onopen: (() => void) | null = null
+  onclose: ((e: { code: number }) => void) | null = null
+  onmessage: ((e: { data: string }) => void) | null = null
+  constructor() {
+    sockets.push(this)
+  }
+  close() {}
+}
+
 afterEach(() => {
   vi.restoreAllMocks()
   vi.unstubAllGlobals()
+  sockets.length = 0
 })
 
 const event = (over: Partial<FeedEvent> = {}): FeedEvent => ({
@@ -33,6 +46,25 @@ const event = (over: Partial<FeedEvent> = {}): FeedEvent => ({
   todos: null,
   ...over,
 })
+
+/** The feed as the socket delivers it: one page, then the agent at work. */
+async function renderWorking(agent?: string) {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => new Response(JSON.stringify({ ticket: 't' }), { status: 200 })),
+  )
+  vi.stubGlobal('WebSocket', StubSocket)
+  render(<Feed projectId="p1" session="s1" running agent={agent} />)
+  await waitFor(() => expect(sockets.length).toBeGreaterThan(0))
+  act(() => {
+    sockets[0].onmessage?.({
+      data: JSON.stringify({ type: 'page', events: [event()], available: true, cursor: '' }),
+    })
+    sockets[0].onmessage?.({
+      data: JSON.stringify({ type: 'prompt', prompt: null, activity: 'working' }),
+    })
+  })
+}
 
 /**
  * Every feed called the agent "Claude" — on each of its rows, and in the
@@ -54,47 +86,14 @@ describe('what the feed calls the agent', () => {
   })
 
   it('names it on its rows and while it works', async () => {
-    // No socket here, so the feed falls back to polling — one page is enough.
-    vi.stubGlobal(
-      'WebSocket',
-      class {
-        constructor() {
-          throw new Error('no sockets in this test')
-        }
-      },
-    )
-    vi.spyOn(api, 'feed').mockResolvedValue({
-      events: [event()],
-      cursor: '',
-      available: true,
-      activity: 'working',
-      prompt: null,
-    } as unknown as FeedPage)
-
-    render(<Feed projectId="p1" session="s1" running agent="Antigravity" />)
+    await renderWorking('Antigravity')
 
     expect(await screen.findByText('Antigravity')).toBeTruthy()
     expect(await screen.findByPlaceholderText('Antigravity is working…')).toBeTruthy()
   })
 
   it('still says Claude is working in a Claude session', async () => {
-    vi.stubGlobal(
-      'WebSocket',
-      class {
-        constructor() {
-          throw new Error('no sockets in this test')
-        }
-      },
-    )
-    vi.spyOn(api, 'feed').mockResolvedValue({
-      events: [event()],
-      cursor: '',
-      available: true,
-      activity: 'working',
-      prompt: null,
-    } as unknown as FeedPage)
-
-    render(<Feed projectId="p1" session="s1" running />)
+    await renderWorking()
 
     expect(await screen.findByPlaceholderText('Claude is working…')).toBeTruthy()
   })

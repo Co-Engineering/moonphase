@@ -33,7 +33,9 @@ terminals over WebSocket; they hold no secrets and no state worth keeping.
 
 A detached `tmux` session per project is the single source of truth; clients attach and
 detach freely and the session never notices. Sessions are individual — each has its own
-`HOME`, its own credentials and its own git worktree.
+`HOME`, its own credentials and its own git worktree. Individual is not private: every
+session in a project runs as the same user, so the people in a project can reach each
+other's sessions ([security model](security.md#boundaries)).
 
 [The session model in full →](sessions.md)
 
@@ -163,6 +165,16 @@ that a run finished does not. The icon badge is derived from what is still in
 the notification shade rather than a counter kept in the worker, because a
 service worker is stopped and restarted at the browser's discretion and any
 total it held would be wrong by morning.
+
+Push does not reach the desktop app: Electron ships no push service, and its
+page is loaded from disk, where a service worker cannot register. So while it
+runs, the page raises notifications itself from the session list it already
+polls, on the same two events a push is sent for, one per session at a time,
+and the app's icon counts the sessions waiting on you. A browser can do the
+same as a fallback when switched on, and stays quiet on any device that has a
+push subscription of its own, so nothing arrives twice. This only works while
+the app is open; the phone is still how you hear about anything with every
+window closed.
 
 ## The harness seam
 

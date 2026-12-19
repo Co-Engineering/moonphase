@@ -42,6 +42,19 @@ Before going back            automatic
 Moonphase test point
 ```
 
+## Not while the agent is working
+
+Going back while the agent is in the middle of something would put files back
+underneath it: its next write lands on top of the restored files, or between the
+*Before going back* point and the restore, and then neither point is what it says
+it is. So while the session shows the agent working, going back asks first:
+
+> The agent is working in this session right now, and going back would change
+> files underneath it. Wait until it stops, or go back anyway.
+
+**Go back anyway** does it regardless. Saving and going back in one session also
+take turns, so two clicks from two devices cannot interleave.
+
 ## Installed packages are left alone
 
 Going back removes files that were created since the point — but not anything your

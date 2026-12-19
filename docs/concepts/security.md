@@ -11,8 +11,11 @@ privileged role but every request-scoped query runs through
 `db.user_session()`, which does `SET LOCAL ROLE authenticated` plus
 `SET LOCAL request.jwt.claims`. RLS policies then apply. A route handler that
 forgets to filter returns an empty set rather than another tenant's servers.
-`db.service_session()` opts out explicitly and is used in exactly two places:
-reading the `private` schema, and background work with no caller.
+`db.service_session()` opts out explicitly. It reads the `private` schema, does
+background work with no caller, and does the privileged reads and writes a
+handler needs after it has checked the caller's access itself, such as setting
+which account a project or session runs on. RLS protects none of those, so each
+one is only as safe as the check in front of it.
 
 **Secrets never reach a client.** SSH keys and harness credentials live in the
 `private` schema, which is not exposed to PostgREST and has RLS enabled with no
@@ -57,6 +60,33 @@ installed on the server — itself off by default. Sysbox virtualizes user
 namespaces per container rather than granting `--privileged` or sharing the
 host's Docker socket, so a container that can run its own Docker still cannot
 reach the host's, or the host itself. See [Docker access](../guides/docker-access.md).
+
+**Sessions in one project are not isolated from each other.** Every session in a
+project's container runs as the same user, `dev`, which has passwordless `sudo`
+(the image grants it in `imagebuild.py`). All of them share one tmux server and
+one network namespace. A session's own `HOME` keeps its credentials and settings
+from colliding with another's; it does not hide them. Anyone who can use the
+project, and any agent running in it, can read every session's harness and
+GitHub credentials, `tmux send-keys` into another person's session, and reach
+whatever another session is listening on. Moonphase refusing to let you type
+into someone else's session is a rule in the API, not a property of the
+container.
+
+People who must not share credentials therefore belong in separate projects,
+each a container with its own files, processes and tmux server. That does not
+separate their network. Every project's container is started on Docker's default
+bridge, where containers on one server can reach each other, so anything a
+project serves on all addresses can be reached from every other project on that
+server. People who must not reach each other's services need different servers,
+and a server's owner can look inside every container on it from a shell,
+whatever level Moonphase gives them. A Docker network per project would close
+the gap between projects; it has not been built.
+
+A user or a container per person would move the credential boundary down to the
+session; that is a product decision that has not been made. Until it is, nothing
+that happens inside a project container (a file an agent writes, a local socket,
+a line in a log) can be taken as proof of which person did it, and no feature
+should treat it as one.
 
 ## Sharing
 

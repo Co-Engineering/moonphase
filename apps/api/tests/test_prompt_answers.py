@@ -230,13 +230,14 @@ async def test_nothing_is_typed_into_a_question_only_the_terminal_can_answer(
 async def test_an_option_is_followed_by_enter_where_the_digit_alone_does_not_confirm(
     container, harness
 ) -> None:
-    """Exactly the keystrokes these harnesses have always been sent, and their
-    pane is not read first: nothing about answering them has changed."""
+    """Exactly the keystrokes these harnesses have always been sent. The pane
+    is read first now, as for every harness: only the screen says whether
+    the question takes numbers or a highlight (see test_cursor_prompts)."""
     fake = container(CLAUDE_PERMISSION)
 
     await activity.send_answer(None, "c", harness, "1", session=SESSION)
 
-    assert fake.calls == [_typed("1"), ENTER]
+    assert fake.calls == [CAPTURE, _typed("1"), ENTER]
 
 
 # --- through the two routes that answer ------------------------------------------
@@ -288,7 +289,7 @@ def project(monkeypatch: pytest.MonkeyPatch):
     ("kind", "pane", "expected"),
     [
         ("antigravity", AGY_PERMISSION, [CAPTURE, _typed("2")]),
-        ("claude_code", CLAUDE_PERMISSION, [_typed("2"), ENTER]),
+        ("claude_code", CLAUDE_PERMISSION, [CAPTURE, _typed("2"), ENTER]),
     ],
 )
 async def test_the_feed_answers_by_the_projects_harness(
@@ -306,7 +307,7 @@ async def test_the_feed_answers_by_the_projects_harness(
     ("kind", "pane", "expected"),
     [
         ("antigravity", AGY_PERMISSION, [CAPTURE, _typed("2")]),
-        ("claude_code", CLAUDE_PERMISSION, [_typed("2"), ENTER]),
+        ("claude_code", CLAUDE_PERMISSION, [CAPTURE, _typed("2"), ENTER]),
     ],
 )
 async def test_answering_from_the_waiting_list_follows_the_same_rule(

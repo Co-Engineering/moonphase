@@ -43,7 +43,11 @@ async function nextSocket(): Promise<StubSocket> {
 
 function pushPrompt(
   socket: StubSocket,
-  prompt: { question: string; options: { key: string; label: string }[] } | null,
+  prompt: {
+    question: string
+    options: { key: string; label: string }[]
+    context?: string | null
+  } | null,
 ) {
   act(() => {
     socket.onmessage?.({
@@ -110,5 +114,58 @@ describe('the compose box while a permission prompt is showing', () => {
 
     fireEvent.click(await screen.findByRole('button', { name: /Yes/ }))
     await waitFor(() => expect(sentKey).toBe('1'))
+  })
+})
+
+
+/**
+ * Claude Code's folder trust question: a highlight moved with the arrows, no
+ * numbers. The server answers it by moving the highlight and checking it;
+ * the phone needs buttons, the screen's warnings, and to say which option it
+ * meant so a question that changed meanwhile is refused rather than answered.
+ */
+describe('a list picked by highlight', () => {
+  const trust = {
+    question: 'Is this a project you created or one you trust?',
+    options: [
+      { key: '1', label: 'No, exit' },
+      { key: '2', label: 'Yes, I trust this folder and its repository' },
+    ],
+    context:
+      'Accessing workspace:\n/home/dev/sessions/La/work\n⚠ This folder pre-approves 1 tool permission in .claude/settings.local.json:\nBash(ssh *)',
+  }
+
+  it('shows what the screen warns about, above the buttons', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => emptyPage()))
+    vi.stubGlobal('WebSocket', StubSocket)
+
+    render(<Feed projectId="p1" session="s1" running />)
+    pushPrompt(await nextSocket(), trust)
+
+    expect(await screen.findByText(/Bash\(ssh \*\)/)).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: /No, exit/ })).toBeInTheDocument()
+  })
+
+  it('sends the option with its label', async () => {
+    const posted: unknown[] = []
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (String(url).includes('/feed/answer')) {
+          posted.push(JSON.parse(String(init?.body)))
+          return new Response(null, { status: 204 })
+        }
+        return emptyPage()
+      }),
+    )
+    vi.stubGlobal('WebSocket', StubSocket)
+
+    render(<Feed projectId="p1" session="s1" running />)
+    pushPrompt(await nextSocket(), trust)
+    fireEvent.click(await screen.findByRole('button', { name: /Yes, I trust this folder/ }))
+
+    await waitFor(() =>
+      expect(posted).toEqual([{ key: '2', label: 'Yes, I trust this folder and its repository' }]),
+    )
   })
 })

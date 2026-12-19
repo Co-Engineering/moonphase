@@ -292,6 +292,17 @@ class Harness(abc.ABC):
 
         return ActivitySignals()
 
+    def interrupt_keys(self) -> tuple[str, ...]:
+        """tmux key names that stop the agent's turn, pressed in this order.
+
+        What the feed's Stop button sends (see `activity.send_interrupt`).
+        Empty means Moonphase does not know the key for this harness, and then
+        no button is offered at all: a guessed key lands in a working agent as
+        input, or in a question it is asking as an answer. Every name must be
+        one `sessions.send_key_names` accepts.
+        """
+        return ()
+
     def parse_transcript_record(self, record: Any, source: str | None = None) -> list[Any]:
         """Turn one transcript line into zero or more `TranscriptEvent`s.
 

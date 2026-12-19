@@ -5,10 +5,22 @@ export class ApiError extends Error {
   constructor(
     readonly status: number,
     message: string,
+    /**
+     * Set when the server refused in a way the person can overrule, such as
+     * closing a session whose uncommitted work cannot be kept. `info` carries
+     * the rest of what it said, for the question that follows.
+     */
+    readonly code?: string,
+    readonly info?: Record<string, unknown>,
   ) {
     super(message)
     this.name = 'ApiError'
   }
+}
+
+/** The code of a refusal the person can overrule, if that is what `err` is. */
+export function refusalCode(err: unknown): string | undefined {
+  return err instanceof ApiError && err.status === 409 ? err.code : undefined
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
@@ -38,6 +50,10 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     // FastAPI puts the message in `detail`, but validation errors make it an
     // array of objects — flatten so the UI always has a string to show.
     const detail = body?.detail
+    // A refusal the person can overrule comes as an object with a code.
+    if (detail && typeof detail === 'object' && typeof detail.message === 'string') {
+      throw new ApiError(response.status, detail.message, detail.code, detail)
+    }
     const message =
       typeof detail === 'string'
         ? detail
@@ -147,6 +163,31 @@ export interface LeftoverSession {
 export interface Leftovers {
   sessions: LeftoverSession[]
   total_bytes: number
+}
+
+export interface LeftoversCleaned {
+  removed: string[]
+  freed_bytes: number
+  /** Not deleted, because their uncommitted work could not be saved first. */
+  kept: { name: string; reason: string }[]
+  /** Deleted after their uncommitted work went into a hidden snapshot. */
+  saved: string[]
+}
+
+/** What a session's checkout holds that is not committed. */
+export interface Uncommitted {
+  files: number
+  bytes: number
+  /** Above this, closing cannot keep it in a hidden snapshot. */
+  limit_bytes: number
+  too_big: boolean
+  /**
+   * Git repositories of their own inside the checkout, counted in `files`. A
+   * snapshot cannot keep what is in them, so closing asks before deleting.
+   */
+  nested?: string[]
+  /** The project is stopped: closing touches nothing on disk, and nothing was counted. */
+  stopped?: boolean
 }
 
 export interface ServerResources {
@@ -363,6 +404,8 @@ export interface WorkspaceProfile {
   antigravity_trust_folders?: boolean
   /** agy’s own settings.json keys every session starts with. */
   antigravity_settings?: Record<string, unknown>
+  /** Whether a Claude Code session cut off by a server restart is told to carry on. */
+  continue_after_restart?: boolean
   harness_connected: boolean
   harness_auth_mode: string | null
   github_connected: boolean
@@ -507,6 +550,7 @@ export type ActivityState =
 export interface PushStatus {
   configured: boolean
   public_key: string | null
+  /** Whether the device that asked is subscribed. Never "any of yours". */
   subscribed: boolean
 }
 
@@ -525,7 +569,13 @@ export interface DiffLine {
 
 export interface FeedEvent {
   id: string
-  kind: 'user' | 'assistant' | 'thinking' | 'tool' | 'result' | 'system'
+  /**
+   * `system` is a note from the harness itself (a background task finished,
+   * an interruption), `command` a command typed at the harness's own prompt
+   * (`/compact`, `! git status`), and `compaction` where the harness
+   * summarised the conversation to make room. None of them is a request.
+   */
+  kind: 'user' | 'assistant' | 'thinking' | 'tool' | 'result' | 'system' | 'command' | 'compaction'
   text: string
   at: string | null
   tool: string | null
@@ -542,6 +592,22 @@ export interface FeedEvent {
   image_data: string | null
   /** A TodoWrite call's own checklist, so the feed can pin the current plan. */
   todos: TodoItem[] | null
+  /** The plan an ExitPlanMode call asks to have approved, as markdown.
+   *  Absent from older servers. */
+  plan?: string | null
+  /** An AskUserQuestion call's questions; on its result, the same questions
+   *  with `answer` filled in. Absent from older servers. */
+  questions?: FeedQuestion[] | null
+}
+
+export interface FeedQuestion {
+  question: string
+  /** The short tag the harness shows above the question. */
+  header: string
+  multi_select: boolean
+  options: { label: string; description: string }[]
+  /** Only on a result's copy: what was picked, or typed instead. */
+  answer: string | null
 }
 
 export interface TodoItem {
@@ -558,6 +624,11 @@ export interface Prompt {
    * would choose whatever is highlighted. Absent from older servers.
    */
   terminal_only?: boolean
+  /**
+   * What the screen says above a list picked by highlight — the warnings
+   * that go with Claude Code's folder trust question, say. Absent otherwise.
+   */
+  context?: string | null
 }
 
 export interface FeedPage {
@@ -566,11 +637,25 @@ export interface FeedPage {
   available: boolean
   activity: ActivityState
   prompt: Prompt | null
+  /**
+   * Whether the session's harness has a key that stops it mid-turn, so the
+   * feed may offer Stop at all. Absent from older servers, which have no
+   * route to stop with.
+   */
+  can_interrupt?: boolean
 }
 
 export interface FeedUpload {
   /** Where the image landed inside the session — fold it into the next message. */
   path: string
+}
+
+export interface FeedInterrupt {
+  /**
+   * Whether the terminal went still after the Escape: the sign the agent
+   * stopped, long before its activity stops saying "working".
+   */
+  stopped: boolean
 }
 
 export interface SessionUpload {
@@ -724,15 +809,29 @@ export const api = {
   /** Directories of sessions that no longer exist. Scans the disk, so slow. */
   leftovers: (projectId: string) =>
     request<Leftovers>(`/api/projects/${projectId}/leftovers`),
-  cleanLeftovers: (projectId: string, names: string[]) =>
-    request<{ removed: string[]; freed_bytes: number }>(
-      `/api/projects/${projectId}/leftovers/clean`,
-      { method: 'POST', body: JSON.stringify({ names }) },
-    ),
-  deleteSession: (projectId: string, name: string) =>
-    request<void>(`/api/projects/${projectId}/sessions/${encodeURIComponent(name)}`, {
-      method: 'DELETE',
+  /**
+   * Folders whose uncommitted work cannot be saved first are kept, and listed
+   * with why, unless `force`.
+   */
+  cleanLeftovers: (projectId: string, names: string[], force = false) =>
+    request<LeftoversCleaned>(`/api/projects/${projectId}/leftovers/clean`, {
+      method: 'POST',
+      body: JSON.stringify({ names, force }),
     }),
+  /**
+   * Refused with a 409 carrying a `code` when its uncommitted work cannot be
+   * kept; `force` closes it anyway, once the person has been told.
+   */
+  deleteSession: (projectId: string, name: string, force = false) =>
+    request<void>(
+      `/api/projects/${projectId}/sessions/${encodeURIComponent(name)}${force ? '?force=true' : ''}`,
+      { method: 'DELETE' },
+    ),
+  /** What closing it would keep in a hidden snapshot, for the confirmation. */
+  sessionUncommitted: (projectId: string, name: string) =>
+    request<Uncommitted>(
+      `/api/projects/${projectId}/sessions/${encodeURIComponent(name)}/uncommitted`,
+    ),
   /** The display name only — tmux_session, its worktree and its branch stay put. */
   renameSession: (projectId: string, name: string, displayName: string) =>
     request<Session>(
@@ -855,6 +954,11 @@ export const api = {
       method: 'PUT',
       body: JSON.stringify(input),
     }),
+  setContinueAfterRestart: (enabled: boolean) =>
+    request<WorkspaceProfile>('/api/profile/continue-after-restart', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    }),
 
   startHarnessLogin: (target?: AccountTarget, harness: HarnessKind = 'claude_code') =>
     request<HarnessLogin>('/api/profile/harness/login/start', {
@@ -917,7 +1021,13 @@ export const api = {
   githubRepos: () => request<GitHubRepo[]>('/api/profile/github/repos'),
 
   // --- notifications --------------------------------------------------------
-  pushStatus: () => request<PushStatus>('/api/notifications'),
+  /** Push is per device, so the device names itself by its own endpoint (null
+   *  when the browser holds no subscription). In the body, not the URL. */
+  pushStatus: (endpoint: string | null) =>
+    request<PushStatus>('/api/notifications/status', {
+      method: 'POST',
+      body: JSON.stringify({ endpoint }),
+    }),
   subscribePush: (input: PushSubscriptionInput) =>
     request<PushStatus>('/api/notifications/subscribe', {
       method: 'POST',
@@ -942,10 +1052,21 @@ export const api = {
     const query = params.toString()
     return request<FeedPage>(`/api/projects/${projectId}/feed${query ? `?${query}` : ''}`)
   },
-  answerFeed: (projectId: string, key: string, session?: string) =>
+  /** `label`, with a tapped option, lets the server refuse if that number means something else on screen by now. */
+  answerFeed: (projectId: string, key: string, session?: string, label?: string) =>
     request<void>(
       `/api/projects/${projectId}/feed/answer${session ? `?session=${encodeURIComponent(session)}` : ''}`,
-      { method: 'POST', body: JSON.stringify({ key }) },
+      { method: 'POST', body: JSON.stringify(label === undefined ? { key } : { key, label }) },
+    ),
+  /**
+   * Stops the agent mid-turn, as Esc in the terminal would. Refused (409)
+   * while a question is showing or the agent is not working, and (429) while
+   * another Stop is on its way or within a few seconds of the last.
+   */
+  interruptFeed: (projectId: string, session?: string) =>
+    request<FeedInterrupt>(
+      `/api/projects/${projectId}/feed/interrupt${session ? `?session=${encodeURIComponent(session)}` : ''}`,
+      { method: 'POST' },
     ),
   /** Drops an image into the session so a message can point at it by path. */
   uploadFeedImage: (projectId: string, file: File, session?: string) => {
@@ -1154,7 +1275,12 @@ export interface Waiting {
   activity_at: string | null
   question: string
   /** Null when the pane could not be parsed into buttons. */
-  prompt: { question: string; options: PromptOption[]; terminal_only?: boolean } | null
+  prompt: {
+    question: string
+    options: PromptOption[]
+    terminal_only?: boolean
+    context?: string | null
+  } | null
   tail: string
 }
 
@@ -1162,10 +1288,15 @@ export async function attention() {
   return request<Waiting[]>('/api/attention')
 }
 
-export async function answerSession(projectId: string, session: string, key: string) {
+export async function answerSession(
+  projectId: string,
+  session: string,
+  key: string,
+  label?: string,
+) {
   return request<void>(
     `/api/projects/${projectId}/sessions/${encodeURIComponent(session)}/answer`,
-    { method: 'POST', body: JSON.stringify({ key }) },
+    { method: 'POST', body: JSON.stringify(label === undefined ? { key } : { key, label }) },
   )
 }
 
@@ -1173,7 +1304,10 @@ export interface ChangedFile {
   path: string
   added: number
   removed: number
+  // 'untracked' (a file git has never seen), 'renamed', 'binary' or 'modified'.
   status: string
+  // What a renamed file used to be called.
+  previous_path: string | null
 }
 
 export interface Changes {
@@ -1184,12 +1318,20 @@ export interface Changes {
   files: ChangedFile[]
   patch: string
   truncated: boolean
+  // The new files were too many or too large to read every time, so they are
+  // listed without their lines.
+  untracked_capped: boolean
   detail: string | null
+  // Send `version` back as `since` and an unchanged worktree answers with
+  // `unchanged` and nothing else, rather than the whole patch again.
+  version: string
+  unchanged: boolean
 }
 
-export async function changes(projectId: string, session: string) {
+export async function changes(projectId: string, session: string, since?: string) {
+  const query = since ? `?since=${encodeURIComponent(since)}` : ''
   return request<Changes>(
-    `/api/projects/${projectId}/sessions/${encodeURIComponent(session)}/changes`,
+    `/api/projects/${projectId}/sessions/${encodeURIComponent(session)}/changes${query}`,
   )
 }
 
@@ -1244,13 +1386,18 @@ export async function saveCheckpoint(projectId: string, session: string, label?:
   )
 }
 
+/**
+ * Refused with a 409 coded `agent_working` while the agent is working; `force`
+ * goes back anyway.
+ */
 export async function restoreCheckpoint(
   projectId: string,
   session: string,
   checkpoint: string,
+  force = false,
 ) {
   return request<Checkpoints>(
-    `/api/projects/${projectId}/sessions/${encodeURIComponent(session)}/checkpoints/${checkpoint}/restore`,
+    `/api/projects/${projectId}/sessions/${encodeURIComponent(session)}/checkpoints/${checkpoint}/restore${force ? '?force=true' : ''}`,
     { method: 'POST' },
   )
 }

@@ -22,7 +22,7 @@ def test_a_diff_reports_files_and_totals() -> None:
         _sections(
             BRANCH="moonphase/oliver-test",
             BASE="main",
-            STAT="12\t3\tapps/api/moonphase/usage.py\n40\t0\ttests/test_usage.py",
+            STAT="12\t3\tapps/api/moonphase/usage.py\0" "40\t0\ttests/test_usage.py\0",
             UNTRACKED="",
             PATCH="diff --git a/x b/x\n+hello",
         )
@@ -43,7 +43,7 @@ def test_untracked_files_are_part_of_what_changed() -> None:
     changed twenty files, and a review screen showing nothing would be worse
     than no review screen."""
     out = changes.parse(
-        _sections(BRANCH="b", BASE="main", STAT="", UNTRACKED="new.py\nother.py", PATCH="")
+        _sections(BRANCH="b", BASE="main", STAT="", UNTRACKED="new.py\0other.py\0", PATCH="")
     )
 
     assert [(f.path, f.status) for f in out.files] == [
@@ -75,10 +75,18 @@ def test_a_directory_that_is_not_a_repository_is_a_state_not_a_crash() -> None:
     assert out.files == []
 
 
-def test_a_patch_at_the_cap_is_marked_truncated() -> None:
-    out = changes.parse(f"{SECTION}PATCH\n" + "x" * changes.MAX_PATCH_BYTES)
+def test_a_patch_the_script_says_it_cut_is_marked_truncated() -> None:
+    out = changes.parse(_sections(TRUNCATED="", PATCH="diff --git a/x b/x"))
 
     assert out.truncated is True
+
+
+def test_a_patch_exactly_the_size_of_the_budget_is_not_called_cut() -> None:
+    """The script knows whether it cut the patch. Guessed from the length that
+    arrived, a patch that happened to fill the budget exactly read as cut."""
+    out = changes.parse(f"{SECTION}PATCH\n" + "x" * changes.MAX_PATCH_BYTES)
+
+    assert out.truncated is False
 
 
 def test_a_short_patch_is_not_marked_truncated() -> None:

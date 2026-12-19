@@ -265,9 +265,30 @@ class PushSubscriptionIn(BaseModel):
         return v
 
 
+class PushRenewIn(PushSubscriptionIn):
+    """A subscription the browser replaced on its own, from the service worker.
+
+    The worker has no sign-in to send, so the old subscription's endpoint and
+    auth secret are the proof instead: only the browser that subscribed and
+    this server ever knew both. The new endpoint is still checked like any
+    other (see PushSubscriptionIn).
+    """
+
+    old_endpoint: str = Field(min_length=8, max_length=2048)
+    old_auth: str = Field(min_length=8, max_length=512)
+
+
+class PushStatusIn(BaseModel):
+    # This device's own subscription, or None when the browser has none. Push
+    # is per device, so "is anyone subscribed" is the wrong question: a second
+    # phone was told it was already on and could never turn itself on.
+    endpoint: str | None = Field(default=None, max_length=2048)
+
+
 class PushStatusOut(BaseModel):
     configured: bool
     public_key: str | None = None
+    # Whether the device that asked is subscribed. Never "any of yours".
     subscribed: bool = False
 
 
@@ -369,6 +390,19 @@ class TodoItemOut(BaseModel):
     status: str
 
 
+class QuestionOptionOut(BaseModel):
+    label: str
+    description: str = ""
+
+
+class QuestionOut(BaseModel):
+    question: str
+    header: str = ""
+    multi_select: bool = False
+    options: list[QuestionOptionOut] = Field(default_factory=list)
+    answer: str | None = None
+
+
 class TranscriptEventOut(BaseModel):
     id: str
     kind: str
@@ -389,6 +423,8 @@ class TranscriptEventOut(BaseModel):
     image_media_type: str | None = None
     image_data: str | None = None
     todos: list[TodoItemOut] | None = None
+    plan: str | None = None
+    questions: list[QuestionOut] | None = None
 
 
 class PromptOptionOut(BaseModel):
@@ -402,6 +438,9 @@ class PromptOut(BaseModel):
     # A question only the terminal can answer — one picked with the arrow
     # keys — so there is nothing to tap and nothing typed is sent to it.
     terminal_only: bool = False
+    # What the screen says above a list picked by highlight: the warnings
+    # that go with Claude Code's folder trust question, say.
+    context: str | None = None
 
 
 class FeedOut(BaseModel):
@@ -414,6 +453,18 @@ class FeedOut(BaseModel):
     activity: str = "unknown"
     # Present only while the agent is blocked on a question.
     prompt: PromptOut | None = None
+    # Whether the session's harness has a key that stops it mid-turn, and so
+    # whether `feed/interrupt` can ever do anything here.
+    can_interrupt: bool = False
+
+
+class InterruptOut(BaseModel):
+    """What came of a Stop that was sent."""
+
+    # Whether the terminal went still after the Escape, which is the feed's
+    # sign that the agent stopped. The activity says so only once the pane
+    # has been still for a while, too late to tell the button to go.
+    stopped: bool
 
 
 class AnswerIn(BaseModel):
@@ -426,6 +477,9 @@ class AnswerIn(BaseModel):
     """
 
     key: str = Field(min_length=1, max_length=8192)
+    # The tapped option's label, sent with its number so the server can refuse
+    # when that number means something else on screen by now.
+    label: str | None = Field(default=None, max_length=400)
 
 
 class UploadOut(BaseModel):
@@ -651,6 +705,9 @@ class WorkspaceProfileOut(BaseModel):
     # agy's own settings.json keys every session starts with — Moonphase's
     # defaults until the person saves their own.
     antigravity_settings: dict[str, Any] = Field(default_factory=dict)
+    # Whether an agent cut off by a server restart is told to carry on; see
+    # WorkspaceProfile.
+    continue_after_restart: bool = False
     # Connection state, never the credentials themselves.
     harness_connected: bool = False
     harness_auth_mode: str | None = None
@@ -669,6 +726,11 @@ class AntigravityFirstRunIn(BaseModel):
     org_id: UUID | None = None
     accept_terms: bool
     trust_folders: bool
+
+
+class ContinueAfterRestartIn(BaseModel):
+    org_id: UUID | None = None
+    enabled: bool
 
 
 # --- project / session Claude config ----------------------------------------
@@ -927,8 +989,10 @@ class ChangedFileOut(BaseModel):
     path: str
     added: int = 0
     removed: int = 0
-    # 'untracked' has no diff to show but is still part of what changed.
+    # 'untracked' is a file git has never seen, 'renamed' one git matched to
+    # the file it used to be, which is `previous_path`.
     status: str = "modified"
+    previous_path: str | None = None
 
 
 class ChangesOut(BaseModel):
@@ -941,9 +1005,16 @@ class ChangesOut(BaseModel):
     files: list[ChangedFileOut] = Field(default_factory=list)
     patch: str = ""
     truncated: bool = False
+    # The new files were too many or too large to read on every poll, so they
+    # are listed without their lines.
+    untracked_capped: bool = False
     # Set when the worktree is not a repository, which is a state to render
     # rather than an error to raise.
     detail: str | None = None
+    # A hash of all of the above. Sent back as `since`, it gets `unchanged`
+    # and nothing else when nothing has changed.
+    version: str = ""
+    unchanged: bool = False
 
 
 class CheckpointOut(BaseModel):
@@ -1247,11 +1318,40 @@ class LeftoversCleanIn(BaseModel):
     """
 
     names: list[str] = Field(max_length=1000)
+    # Delete even the ones whose uncommitted work could not be saved, after the
+    # person was told which and why.
+    force: bool = False
+
+
+class LeftoverKeptOut(BaseModel):
+    name: str
+    reason: str
 
 
 class LeftoversCleanOut(BaseModel):
     removed: list[str]
     freed_bytes: int
+    # Not deleted, because their uncommitted work could not be saved first.
+    kept: list[LeftoverKeptOut] = Field(default_factory=list)
+    # Deleted after their uncommitted work went into a hidden snapshot, which a
+    # session of the same name gets back.
+    saved: list[str] = Field(default_factory=list)
+
+
+class UncommittedOut(BaseModel):
+    """What closing a session would have to keep, for its confirmation."""
+
+    files: int
+    bytes: int
+    # Above this, a closing session's work is too big for a hidden snapshot.
+    limit_bytes: int
+    too_big: bool
+    # Git repositories of their own inside the checkout, counted in `files`. A
+    # snapshot cannot keep what is in them, so closing asks before deleting.
+    nested: list[str] = Field(default_factory=list)
+    # The project's container is not running, so closing touches nothing on
+    # disk and nothing was counted: the folder stays, as a leftover.
+    stopped: bool = False
 
 
 class LiveWindowOut(BaseModel):

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  deviceStatus,
   disable as disablePush,
   enable as enablePush,
   isApplePhone,
@@ -31,6 +32,8 @@ import { accountName } from '../components/AccountPicker'
 import { harnessCopy } from '../lib/harness'
 import { playAlertSound, soundChoiceLabel, SOUND_CHOICES, type SoundChoice } from '../lib/sound'
 import { useSoundAlertPreference } from '../lib/soundAlertPreference'
+import { isDesktop } from '../lib/desktop'
+import { usePageNotificationPreference } from '../lib/pageNotifications'
 
 interface Props {
   onClose: () => void
@@ -148,7 +151,10 @@ export function Settings({ onClose, onSaved }: Props) {
         ) : tab === 'accounts' ? (
           <AccountsTab profile={profile} busy={busy} run={run} />
         ) : tab === 'harness' ? (
-          <HarnessSettingsTab profile={profile} busy={busy} run={run} />
+          <>
+            <ContinueAfterRestart profile={profile} busy={busy} run={run} />
+            <HarnessSettingsTab profile={profile} busy={busy} run={run} />
+          </>
         ) : tab === 'antigravity' ? (
           <>
             <AntigravitySettings profile={profile} busy={busy} run={run} />
@@ -1167,6 +1173,58 @@ function GitHubAccount({
 
 // --- harness settings -------------------------------------------------------
 
+/**
+ * Whether a session cut off by a server restart is told to carry on.
+ *
+ * After a restart every session comes back by itself with its conversation
+ * reopened (`claude --continue`), and then waits, so an agent that was half way
+ * through a task sits there until someone notices. Off unless turned on: the
+ * step the restart cut off may already have happened, and trusting the agent
+ * to check before it repeats one is the person's call. Saves as it is ticked,
+ * and is read at the restart, so it covers sessions already running.
+ */
+function ContinueAfterRestart({
+  profile,
+  busy,
+  run,
+}: {
+  profile: WorkspaceProfile
+  busy: boolean
+  run: Runner
+}) {
+  const enabled = !!profile.continue_after_restart
+  return (
+    <div className="card inner">
+      <h3>After a server restart</h3>
+      <label className="check">
+        <input
+          type="checkbox"
+          checked={enabled}
+          disabled={busy}
+          onChange={(e) =>
+            void run(
+              () => api.setContinueAfterRestart(e.target.checked),
+              'Saved. It applies from the next restart.',
+            )
+          }
+        />
+        <span>
+          Continue interrupted work after a restart
+          <span className="hint">
+            Your sessions come back by themselves after a server restart, with the
+            conversation reopened, and then wait for you. With this on, a session that
+            was working when the server went down is told to carry on once Claude is
+            ready, and asked to check first whether the step it was in the middle of
+            already happened, so that a push or a migration is not done twice. Not if
+            it stopped more than half an hour before, or if someone is already back
+            at it.
+          </span>
+        </span>
+      </label>
+    </div>
+  )
+}
+
 function HarnessSettingsTab({
   profile,
   busy,
@@ -1687,12 +1745,35 @@ function NotificationsPanel({ run }: { run: Runner }) {
   const [notice, setNotice] = useState<string | null>(null)
   const [working, setWorking] = useState(false)
   const [soundPreference, updateSoundPreference] = useSoundAlertPreference()
+  const [pageNotifications, setPageNotifications] = usePageNotificationPreference()
 
   const support = pushSupport()
+  // Absent in some embedded browsers and in older iOS outside the home
+  // screen, where there is nothing this switch could turn on.
+  const canNotifyHere = typeof Notification !== 'undefined'
+
+  // A browser asks here, because someone pressed something; the poll that
+  // raises these never asks on its own. Electron answers without asking.
+  const togglePageNotifications = async (on: boolean) => {
+    setError(null)
+    if (on && !isDesktop() && Notification.permission !== 'granted') {
+      const permission = await Notification.requestPermission()
+      if (permission !== 'granted') {
+        setError(
+          permission === 'denied'
+            ? 'Notifications are blocked for this site. Allow them in your browser settings.'
+            : 'Notification permission was dismissed.',
+        )
+        return
+      }
+    }
+    setPageNotifications(on)
+  }
 
   const load = useCallback(async () => {
     try {
-      setStatus(await api.pushStatus())
+      // This device's own status: the button below is "on this device".
+      setStatus(await deviceStatus())
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err))
     }
@@ -1801,6 +1882,29 @@ function NotificationsPanel({ run }: { run: Runner }) {
               Send a test
             </button>
           )}
+        </div>
+      )}
+
+      {canNotifyHere && (
+        <div style={{ marginTop: 18 }}>
+          <h3>While the app is open</h3>
+          <p className="hint">
+            {isDesktop()
+              ? 'A notification from this app when one of your sessions starts waiting or ' +
+                'finishes while the app is in the background. Where the dock supports it, ' +
+                'the icon also counts the sessions waiting on you.'
+              : 'For a computer that is not enabled for push: a notification from this tab ' +
+                'when one of your sessions starts waiting or finishes while the tab is in the ' +
+                'background. Once push is enabled here this stays quiet, so nothing arrives twice.'}
+          </p>
+          <label className="check">
+            <input
+              type="checkbox"
+              checked={pageNotifications}
+              onChange={(e) => void togglePageNotifications(e.target.checked)}
+            />
+            <span>Show a notification when a session needs me or finishes</span>
+          </label>
         </div>
       )}
 

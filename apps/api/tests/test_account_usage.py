@@ -418,6 +418,17 @@ async def test_deleting_a_session_reads_it_one_last_time_before_its_home_goes(
     monkeypatch.setattr(projects.workspaces, "remove_worktree", step("worktree removed"))
     monkeypatch.setattr(projects.sessions, "remove_session_home", step("home removed"))
 
-    await projects.delete_session(project_id, "s", SimpleNamespace(claims={}, user_id="u"))
+    async def inspect(*a: Any, **k: Any):
+        return SimpleNamespace(state="running")
+
+    async def preserve(*a: Any, **k: Any):
+        return projects.workspaces.Preserved(0, 0, None, False)
+
+    monkeypatch.setattr(projects.docker_remote, "inspect", inspect)
+    monkeypatch.setattr(projects.workspaces, "preserve_worktree", preserve)
+
+    await projects.delete_session(
+        project_id, "s", SimpleNamespace(claims={}, user_id="u", email=None)
+    )
 
     assert done.index("captured") < done.index("home removed")

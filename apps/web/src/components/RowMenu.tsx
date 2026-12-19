@@ -9,6 +9,12 @@ export interface RowAction {
   disabledReason?: string
   /** Second line, for what an action will actually do. */
   detail?: string
+  /**
+   * For a confirmation that depends on something only the server knows, such
+   * as how many uncommitted files closing a session will keep. Asked when the
+   * confirmation opens; `detail` shows until it answers.
+   */
+  confirmDetail?: () => Promise<string>
 }
 
 /**
@@ -41,7 +47,25 @@ export function RowMenu({
   actions: RowAction[]
 }) {
   const [open, setOpen] = useState(false)
-  const [confirming, setConfirming] = useState<string | null>(null)
+  const [confirming, setConfirmingLabel] = useState<string | null>(null)
+  const [loaded, setLoaded] = useState<{ label: string; text: string } | null>(null)
+  // Which confirmation is current, so an answer for one that has since been
+  // cancelled or replaced is dropped rather than shown under another.
+  const asked = useRef(0)
+  const setConfirming = (label: string | null) => {
+    asked.current += 1
+    setConfirmingLabel(label)
+    setLoaded(null)
+    const action = label ? actions.find((a) => a.label === label) : undefined
+    if (!label || !action?.confirmDetail) return
+    const ask = asked.current
+    action.confirmDetail().then(
+      (text) => {
+        if (asked.current === ask) setLoaded({ label, text })
+      },
+      () => {},
+    )
+  }
   const container = useRef<HTMLDivElement>(null)
   const trigger = useRef<HTMLButtonElement>(null)
   const items = useRef<HTMLDivElement>(null)
@@ -53,7 +77,8 @@ export function RowMenu({
 
   // Measured before the browser paints, so the menu never shows up in the
   // wrong place first. Re-run when `confirming` changes, because the menu
-  // grows when it asks and a taller menu may no longer fit below.
+  // grows when it asks and a taller menu may no longer fit below — and again
+  // when a loaded confirmation arrives, which can make it taller still.
   useLayoutEffect(() => {
     if (!open) {
       setPlace(null)
@@ -74,7 +99,7 @@ export function RowMenu({
         ? { bottom: window.innerHeight - anchor.top + 4 }
         : { top: anchor.bottom + 4 }),
     })
-  }, [open, confirming])
+  }, [open, confirming, loaded])
 
   useEffect(() => {
     if (!open) return
@@ -91,16 +116,19 @@ export function RowMenu({
 
   useEffect(() => {
     if (!open) return
+    // The bare setter: a confirmation loading when the menu closes can only
+    // land on a menu that is no longer showing it, and opening again starts
+    // from nothing.
     const dismiss = (event: MouseEvent) => {
       if (!container.current?.contains(event.target as Node)) {
         setOpen(false)
-        setConfirming(null)
+        setConfirmingLabel(null)
       }
     }
     const escape = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         setOpen(false)
-        setConfirming(null)
+        setConfirmingLabel(null)
       }
     }
     // Capture, so a click anywhere closes this before that click does whatever
@@ -153,7 +181,10 @@ export function RowMenu({
               </span>
             ) : confirming === action.label ? (
               <span className="row-menu-item confirming" key={action.label}>
-                <span className="hint">{action.detail ?? 'This cannot be undone.'}</span>
+                <span className="hint">
+                  {(loaded?.label === action.label ? loaded.text : action.detail) ??
+                    'This cannot be undone.'}
+                </span>
                 <span className="row-menu-confirm">
                   <button
                     className="danger"

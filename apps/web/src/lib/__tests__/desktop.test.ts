@@ -1,8 +1,15 @@
-import { afterEach, describe, expect, it } from 'vitest'
-import { isDesktop, isMacDesktop, sessionWindowUrl } from '../desktop'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { appHasFocus, isDesktop, isMacDesktop, sessionWindowUrl, setDockBadge } from '../desktop'
 import { forgetHost, rememberHost } from '../host'
 
-const win = window as unknown as { moonphase?: { desktop: boolean; platform: string } }
+const win = window as unknown as {
+  moonphase?: {
+    desktop: boolean
+    platform: string
+    setBadgeCount?: (count: number) => void
+    anyWindowFocused?: () => Promise<boolean>
+  }
+}
 
 afterEach(() => {
   delete win.moonphase
@@ -61,5 +68,61 @@ describe('sessionWindowUrl', () => {
     expect(url.searchParams.get('window')).toBe('session')
     expect(url.searchParams.get('project')).toBe('proj-1')
     expect(url.searchParams.get('session')).toBe('sess-1')
+  })
+})
+
+/**
+ * The page sends the waiting count whether or not anything can show it. A
+ * browser has no shell to send it to, and a session window can load a newer
+ * page than the installed app's bridge knows how to answer — neither may throw.
+ */
+describe('setDockBadge', () => {
+  it('hands the count to the desktop shell', () => {
+    const setBadgeCount = vi.fn()
+    win.moonphase = { desktop: true, platform: 'darwin', setBadgeCount }
+    setDockBadge(3)
+    expect(setBadgeCount).toHaveBeenCalledWith(3)
+  })
+
+  it('does nothing in a plain browser tab', () => {
+    expect(() => setDockBadge(3)).not.toThrow()
+  })
+
+  it('does nothing under an older shell that has no badge to set', () => {
+    win.moonphase = { desktop: true, platform: 'darwin' }
+    expect(() => setDockBadge(3)).not.toThrow()
+  })
+})
+
+/**
+ * Someone working in a session's own window has the main window in the
+ * background, and that is still Moonphase in front of them. Asking the shell
+ * is what keeps a notification about the very session they are looking at
+ * from popping up over it.
+ */
+describe('appHasFocus', () => {
+  afterEach(() => vi.restoreAllMocks())
+
+  it('takes the shell’s word over this window’s own', async () => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    win.moonphase = { desktop: true, platform: 'linux', anyWindowFocused: async () => true }
+    expect(await appHasFocus()).toBe(true)
+  })
+
+  it('falls back to this window in a browser tab', async () => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(false)
+    expect(await appHasFocus()).toBe(false)
+  })
+
+  it('falls back to this window when the shell cannot answer', async () => {
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+    win.moonphase = {
+      desktop: true,
+      platform: 'linux',
+      anyWindowFocused: async () => {
+        throw new Error('No handler registered')
+      },
+    }
+    expect(await appHasFocus()).toBe(true)
   })
 })

@@ -530,6 +530,70 @@ pre {
   flex: 1;
 }
 
+/* Toasts: what an action from a menu that has already closed has to say.
+   Coloured like the banners, so an error reads the same wherever it shows. */
+.toasts {
+  position: fixed;
+  right: 16px;
+  bottom: 16px;
+  z-index: 120;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: min(420px, calc(100vw - 32px));
+}
+
+.toast {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 10px 10px 12px;
+  border: 1px solid;
+  border-radius: var(--radius);
+  font-size: 13px;
+  line-height: 1.5;
+  box-shadow: 0 10px 30px rgb(0 0 0 / 45%);
+}
+
+.toast.error {
+  background: #2a1620;
+  border-color: #5d2b39;
+  color: #ffa8b8;
+}
+
+.toast.info {
+  background: #16202a;
+  border-color: #2b475d;
+  color: #a8d4ff;
+}
+
+.toast-message {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+
+.toast button {
+  flex: none;
+  padding: 3px 10px;
+  font-size: 12px;
+}
+
+.toast button.toast-dismiss {
+  padding: 0 6px;
+  font-size: 16px;
+  line-height: 1.4;
+  color: inherit;
+}
+
+@media (max-width: 720px) {
+  .toasts {
+    left: 12px;
+    right: 12px;
+    bottom: 12px;
+    max-width: none;
+  }
+}
+
 .keyblock {
   background: var(--bg-input);
   border: 1px solid var(--border-strong);
@@ -1698,6 +1762,163 @@ button.linkish:hover:not(:disabled) {
   max-height: none;
 }
 
+/* A command typed at the agent's own prompt (/compact, ! git status): what
+   the person did, so it sits small and quiet rather than as a "You" bubble. */
+.feed-command {
+  margin-bottom: 8px;
+}
+
+.feed-command-chip {
+  display: inline-block;
+  max-width: 100%;
+  padding: 2px 9px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  font-family: var(--mono);
+  font-size: 12px;
+  color: var(--text-dim);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: middle;
+}
+
+/* The harness's own word on something: a background task finishing, an
+   interruption. Context for what the agent does next, nothing to act on. */
+.feed-note {
+  font-size: 12px;
+  font-style: italic;
+  color: var(--text-faint);
+  margin-bottom: 8px;
+}
+
+/* Where the conversation was compacted: a rule across the feed, since
+   everything above it is only a summary to the agent from here on. */
+.feed-compaction {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 16px 0;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--text-faint);
+}
+
+.feed-compaction::before,
+.feed-compaction::after {
+  content: '';
+  flex: 1;
+  border-top: 1px dashed var(--border-strong);
+}
+
+/* A plan or a set of questions: something to read before answering, so a
+   bordered card in the same family as a diff rather than a one-line row. */
+.feed-plan,
+.feed-ask {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--bg-panel);
+  padding: 10px 12px;
+}
+
+.feed-plan-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.feed-plan-label,
+.feed-ask-header {
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--text-faint);
+}
+
+.feed-plan-copy {
+  padding: 2px 10px;
+  font-size: 12px;
+}
+
+.feed-plan-toggle {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 4px 0;
+  background: none;
+  border: none;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+.feed-plan-toggle:hover:not(:disabled) {
+  background: none;
+  color: var(--text);
+}
+
+.feed-ask-question + .feed-ask-question {
+  border-top: 1px solid var(--border);
+  margin-top: 10px;
+  padding-top: 10px;
+}
+
+.feed-ask-text {
+  color: var(--text);
+  margin: 2px 0 6px;
+}
+
+.feed-ask-options {
+  margin: 0;
+  padding-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.feed-ask-option {
+  color: var(--text-dim);
+}
+
+.feed-ask-option::marker {
+  color: var(--text-faint);
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.feed-ask-option.chosen .feed-ask-option-label {
+  color: var(--green);
+}
+
+.feed-ask-option.chosen .feed-ask-option-label::after {
+  content: ' ✓';
+}
+
+.feed-ask-option-description {
+  display: block;
+  font-size: 12px;
+  color: var(--text-faint);
+}
+
+.feed-ask-answer {
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--text);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.feed-ask-answer-label {
+  margin-right: 8px;
+  font-size: 10px;
+  text-transform: uppercase;
+  letter-spacing: 0.07em;
+  color: var(--text-faint);
+}
+
 .feed-error {
   color: var(--red);
   font-size: 12px;
@@ -2727,6 +2948,23 @@ button.linkish:hover:not(:disabled) {
   padding: 4px 8px 4px 4px;
 }
 
+/* Asking before closing: the question takes a line of its own under the row. */
+.session-card.closing {
+  flex-wrap: wrap;
+}
+
+.session-close-confirm {
+  flex-basis: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0 8px 8px;
+}
+
+.session-close-confirm .hint {
+  margin: 0;
+}
+
 .session-enter {
   flex: 1;
   display: flex;
@@ -3733,4 +3971,47 @@ button.link.danger { color: var(--red); }
 
 .settings-subhead {
   margin: 18px 0 4px;
+}
+
+/* --- what a highlighted list's screen says above it ------------------------ */
+/* Claude Code's folder trust question: what the folder pre-approves, and that
+   yes trusts the whole repository. Kept as the terminal wrote it, scrollable
+   rather than cut, since the warning is the reason to answer no. */
+
+.feed-prompt-context {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+  align-self: stretch;
+  box-sizing: border-box;
+  font: 12.5px/1.45 var(--mono);
+  color: var(--text-dim);
+  background: var(--bg-input);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 8px 10px;
+  margin: 6px 0 10px;
+  max-height: 14em;
+  overflow-y: auto;
+}
+
+/* --- keys a phone keyboard lacks, under the terminal ----------------------- */
+
+.terminal-keys {
+  display: flex;
+  gap: 4px;
+  padding: 6px 8px;
+  overflow-x: auto;
+  border-top: 1px solid var(--border);
+  background: var(--bg-panel);
+  flex: none;
+}
+
+/* Eight keys share the row, so all of them fit a 330px-wide phone. */
+.terminal-keys button {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 40px;
+  padding: 0 4px;
+  font: 500 15px/1 var(--mono);
 }

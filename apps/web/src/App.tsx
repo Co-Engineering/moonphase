@@ -36,13 +36,23 @@ import {
   SessionAccountSwitcher,
 } from './components/AccountPicker'
 import { readSoundAlertPreference } from './lib/soundAlertPreference'
-import { justStartedWaiting } from './lib/sessionActivity'
+import { forgetDrafts } from './lib/feedDraft'
+import { alertsFor, withLastKnown } from './lib/sessionActivity'
+import {
+  closeSessionNotification,
+  closeStaleNotifications,
+  mayNotifyFromPage,
+  notifySession,
+  pageNotificationsAllowed,
+  titleWithCount,
+  whereToOpen,
+} from './lib/pageNotifications'
 import { Logo } from './components/Logo'
 import { ProjectTerminal } from './components/Terminal'
 import { Auth } from './routes/Auth'
 import { Connect } from './routes/Connect'
 import { Setup } from './routes/Setup'
-import { setBadge } from './lib/notifications'
+import { forgetDevice, keepSubscribed, tidyNotifications } from './lib/notifications'
 import {
   currentHost,
   fetchConfig,
@@ -65,10 +75,20 @@ import { Feed } from './components/Feed'
 import { Share } from './components/Share'
 import { Attention, waiting } from './components/Attention'
 import { SessionWindow } from './routes/SessionWindow'
-import { announceApiHost, isMacDesktop, openSessionWindow, sessionWindowUrl } from './lib/desktop'
+import {
+  announceApiHost,
+  appHasFocus,
+  isMacDesktop,
+  openSessionWindow,
+  sessionWindowUrl,
+  setDockBadge,
+} from './lib/desktop'
 import { HostDialog } from './components/HostDialog'
 import { RowMenu } from './components/RowMenu'
 import { RenameDialog } from './components/RenameDialog'
+import { Toasts } from './components/Toasts'
+import { showError, showToast } from './lib/toast'
+import { CLOSE_CHECKING, closeAnywayQuestion, loadCloseDetail } from './lib/closing'
 import { ClaudeConfigDialog } from './components/ClaudeConfigDialog'
 
 export function App() {
@@ -97,7 +117,13 @@ export function App() {
       setSession(data.session)
       setReady(true)
     })
-    supabase.auth.onAuthStateChange((_event, updated) => setSession(updated))
+    supabase.auth.onAuthStateChange((event, updated) => {
+      // Unsent Feed drafts are kept by project and session, not by person, so
+      // on a shared computer the next person to sign in would find them.
+      // Here rather than at the button, so a sign-out from anywhere counts.
+      if (event === 'SIGNED_OUT') forgetDrafts()
+      setSession(updated)
+    })
   }, [])
 
   useEffect(() => {
@@ -170,21 +196,6 @@ export function App() {
     }
   }, [config])
 
-  // Above every early return: a hook placed after one runs on some renders and
-  // not others, and React tears the whole tree down when the count changes —
-  // which shows up as a blank window with the error only in the console.
-  // Opening the app is the acknowledgement: whatever was waiting has now been
-  // seen, so the icon should stop claiming otherwise.
-  useEffect(() => {
-    if (!session) return
-    void setBadge(0)
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') void setBadge(0)
-    }
-    document.addEventListener('visibilitychange', onVisible)
-    return () => document.removeEventListener('visibilitychange', onVisible)
-  }, [session])
-
   if (!config) {
     if (reconnecting) {
       return (
@@ -235,10 +246,20 @@ export function App() {
   )
 }
 
+/**
+ * Sign out, after taking this device off the push list: a signed-out phone
+ * used to go on receiving its last user's questions. In that order because
+ * removing the subscription is an API call, which needs the sign-in.
+ */
+async function signOut(): Promise<void> {
+  await forgetDevice()
+  await client().auth.signOut()
+}
+
 type ShareTarget = { kind: 'servers' | 'projects'; id: string; name: string }
 type ConfigureTarget = { projectId: string; projectName: string; session?: string }
 
-function Shell({ email }: { email: string }) {
+export function Shell({ email }: { email: string }) {
   // A session is part of the selection rather than a tab inside a project:
   // it is the thing you are actually looking at, so it belongs in the place
   // that says what you are looking at.
@@ -310,7 +331,16 @@ function Shell({ email }: { email: string }) {
   const profile = useResource(() => api.profile(), [])
   // Every session, in one query and without touching a server. Listing what
   // exists must not cost a connection to a machine that may be asleep.
-  const sessions = useResource(() => api.allSessions(), [], { pollMs: 10000 })
+  //
+  // With the sound alert or the page's own notifications on, this keeps
+  // polling while the window is hidden: both are driven by it, and they
+  // matter most when this window is out of sight, such as in the desktop app,
+  // which has no push, with a session popped out into its own window and this
+  // one minimised.
+  const sessions = useResource(() => api.allSessions(), [], {
+    pollMs: 10000,
+    pollWhileHidden: () => readSoundAlertPreference().enabled || mayNotifyFromPage(),
+  })
   // Per harness: an Antigravity project or session gets Antigravity accounts,
   // never Claude's, which the backend would refuse for it.
   const accounts = useHarnessAccounts(projects.data, sessions.data, harnesses.data)
@@ -329,22 +359,35 @@ function Shell({ email }: { email: string }) {
     'claude_code'
   const environments = useResource(() => api.environments(), [])
 
-  // A sound for the case push notifications don't cover: sitting right here
-  // with the app open, looking at a different session than the one that just
-  // started waiting. Compares this poll's activity against the previous
-  // one — null on the first poll, deliberately, so opening the app to a
-  // session that was already waiting doesn't announce itself as new.
-  const previousActivityRef = useRef<Map<string, ActivityState> | null>(null)
+  // Opening the app, or coming back to it, tidies the notification shade:
+  // notifications for sessions that have moved on are closed and the icon's
+  // count is recomputed from what is left (see tidyNotifications). Only ever
+  // with a list fetched after that moment, never the one from before the app
+  // was put away, which can be older than the notifications it would judge.
+  const tidyPending = useRef(true)
+  const reloadSessions = sessions.reload
   useEffect(() => {
-    const list = sessions.data
-    if (!list) return
-    const current = new Map(list.map((s) => [s.id, liveActivity(s)]))
-    const preference = readSoundAlertPreference()
-    if (preference.enabled && justStartedWaiting(previousActivityRef.current, current, list)) {
-      playAlertSound(preference.choice)
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible') return
+      tidyPending.current = true
+      void reloadSessions(true)
     }
-    previousActivityRef.current = current
+    document.addEventListener('visibilitychange', onVisible)
+    return () => document.removeEventListener('visibilitychange', onVisible)
+  }, [reloadSessions])
+  useEffect(() => {
+    if (!sessions.data || !tidyPending.current) return
+    tidyPending.current = false
+    void tidyNotifications(sessions.data)
   }, [sessions.data])
+
+  // Where notification permission is already granted, keep this device
+  // subscribed: a subscription the browser replaced or the server forgot is
+  // renewed on start, rather than notifications just stopping until someone
+  // thinks to look in Settings.
+  useEffect(() => {
+    void keepSubscribed().catch(() => undefined)
+  }, [])
 
   const reloadAll = useCallback(() => {
     void servers.reload(true)
@@ -361,6 +404,85 @@ function Shell({ email }: { email: string }) {
     setShowSidebar(false)
   }, [])
 
+  // What this poll says that the previous one did not, told the ways push
+  // does not cover. A sound for sitting right here while one of your sessions
+  // starts waiting — but not the one already in front of you, whose question
+  // you can watch appear. And where push cannot reach at all (the desktop
+  // app, or a computer never enrolled), a notification from the page while
+  // the window is in the background. Null on the first poll, deliberately,
+  // so opening the app to a session that was already waiting doesn't
+  // announce itself as new.
+  const previousActivityRef = useRef<Map<string, ActivityState> | null>(null)
+  // Read through refs rather than listed as dependencies: picking a session
+  // is not a poll, and re-running this on it would compare a poll with itself.
+  const selectedRef = useRef(selected)
+  selectedRef.current = selected
+  // The latest list, for a notification clicked long after it went up.
+  const sessionsRef = useRef(sessions.data)
+  sessionsRef.current = sessions.data
+  useEffect(() => {
+    const list = sessions.data
+    if (!list) return
+    const previous = previousActivityRef.current
+    const current = new Map(list.map((s) => [s.id, liveActivity(s)]))
+    previousActivityRef.current = withLastKnown(previous, current)
+    closeStaleNotifications(current)
+
+    // Selected is not enough: a minimised window or a background tab shows
+    // nothing, and a window beside the one you are typing in is not being
+    // watched either. Then the sound is the way to find out.
+    const shown = selectedRef.current
+    const onScreen =
+      document.visibilityState === 'visible' &&
+      document.hasFocus() &&
+      shown?.kind === 'project' &&
+      shown.session
+        ? { projectId: shown.id, session: shown.session }
+        : null
+    const preference = readSoundAlertPreference()
+    const alerts = alertsFor(previous, current, list, {
+      onScreen,
+      soundOn: preference.enabled,
+    })
+    if (alerts.chime) playAlertSound(preference.choice)
+
+    // With Moonphase in front the sidebar and the sound already said it.
+    if (alerts.notify.length === 0) return
+    void (async () => {
+      if ((await appHasFocus()) || !(await pageNotificationsAllowed())) return
+      for (const { transition, silent } of alerts.notify) {
+        notifySession(transition, {
+          onOpen: (ref) => {
+            const target = whereToOpen(ref, sessionsRef.current)
+            selectProject(target.projectId, target.session)
+          },
+          silent,
+        })
+      }
+    })()
+  }, [sessions.data, selectProject])
+
+  // Opening a session is reading whatever notification it raised.
+  useEffect(() => {
+    if (selected?.kind === 'project' && selected.session) {
+      closeSessionNotification({ projectId: selected.id, session: selected.session })
+    }
+  }, [selected])
+
+  // The count of sessions waiting on you, wherever there is room to show it
+  // outside the page: the app's icon in the desktop app (which hides it while
+  // the app has focus), and the title, which is what a background tab or a
+  // Windows taskbar entry, with no count of its own, still shows.
+  const waitingCount = waiting(sessions.data ?? []).length
+  useEffect(() => {
+    setDockBadge(waitingCount)
+    document.title = titleWithCount(waitingCount)
+    return () => {
+      setDockBadge(0)
+      document.title = titleWithCount(0)
+    }
+  }, [waitingCount])
+
   // Closing a session you are currently looking at must drop you back at the
   // project rather than leaving `selected` pointing at a session that no
   // longer exists: the terminal view stayed up for a session that was gone,
@@ -369,18 +491,39 @@ function Shell({ email }: { email: string }) {
   // by that name again, and since a closed session's branch is deliberately
   // kept, the server quietly started a new one right back on it — so closing
   // your only session never actually let you start a clean one.
+  //
+  // A close the server refused because the session's uncommitted work could
+  // not be kept turns into a question, asked where the menu was: the menu has
+  // closed by the time the answer comes back.
   const closeSession = useCallback(
     (projectId: string, tmuxSession: string) => {
-      void api.deleteSession(projectId, tmuxSession).then(() => {
-        setSelected((current) =>
-          current?.kind === 'project' &&
-          current.id === projectId &&
-          current.session === tmuxSession
-            ? { kind: 'project', id: projectId }
-            : current,
+      const attempt = (force: boolean) =>
+        api.deleteSession(projectId, tmuxSession, force).then(
+          () => {
+            setSelected((current) =>
+              current?.kind === 'project' &&
+              current.id === projectId &&
+              current.session === tmuxSession
+                ? { kind: 'project', id: projectId }
+                : current,
+            )
+            reloadAll()
+          },
+          (err) => {
+            const question = force ? null : closeAnywayQuestion(err, tmuxSession)
+            if (question) {
+              showToast(question, {
+                tone: 'error',
+                action: { label: 'Close anyway', danger: true, run: () => void attempt(true) },
+              })
+            } else {
+              showError(`Could not close ${tmuxSession}`, err)
+            }
+            // The agent may have been stopped before the refusal.
+            reloadAll()
+          },
         )
-        reloadAll()
-      })
+      void attempt(false)
     },
     [reloadAll],
   )
@@ -419,13 +562,27 @@ function Shell({ email }: { email: string }) {
   // session to then go find it themselves.
   const duplicateSession = useCallback(
     (projectId: string, tmuxSession: string) => {
-      void api.duplicateSession(projectId, tmuxSession).then((created) => {
-        setStartNote(created.start_note ? { projectId, note: created.start_note } : null)
-        selectProject(projectId, created.tmux_session)
+      void api.duplicateSession(projectId, tmuxSession).then(
+        (created) => {
+          setStartNote(created.start_note ? { projectId, note: created.start_note } : null)
+          selectProject(projectId, created.tmux_session)
+          reloadAll()
+        },
+        (err) => showError(`Could not duplicate ${tmuxSession}`, err),
+      )
+    },
+    [reloadAll, selectProject],
+  )
+
+  // Said in a toast, because the menu it was chosen from has already closed.
+  const deleteProject = useCallback(
+    (project: Project) => {
+      void api.deleteProject(project.id).then(reloadAll, (err) => {
+        showError(`Could not remove ${project.name}`, err)
         reloadAll()
       })
     },
-    [reloadAll, selectProject],
+    [reloadAll],
   )
 
   // A notification names the thing that needs answering, and tapping it has to
@@ -582,10 +739,10 @@ function Shell({ email }: { email: string }) {
                         disabledReason:
                           server.access === 'admin' ? undefined : 'not yours',
                         onSelect: () =>
-                          void api
-                            .deleteServer(server.id)
-                            .then(reloadAll)
-                            .catch(() => reloadAll()),
+                          void api.deleteServer(server.id).then(reloadAll, (err) => {
+                            showError(`Could not remove ${server.name}`, err)
+                            reloadAll()
+                          }),
                       },
                     ]}
                   />
@@ -624,9 +781,7 @@ function Shell({ email }: { email: string }) {
                           name: project.name,
                         })
                       }
-                      onRemove={(project) =>
-                        void api.deleteProject(project.id).then(reloadAll)
-                      }
+                      onRemove={deleteProject}
                       onRename={(item) =>
                         setRenaming({
                           kind: 'project',
@@ -705,7 +860,7 @@ function Shell({ email }: { email: string }) {
                       name: item.name,
                     })
                   }
-                  onRemove={(item) => void api.deleteProject(item.id).then(reloadAll)}
+                  onRemove={deleteProject}
                   onRename={(item) =>
                     setRenaming({ kind: 'project', id: item.id, name: item.name })
                   }
@@ -781,7 +936,7 @@ function Shell({ email }: { email: string }) {
           <button className="ghost" onClick={() => setShowSettings(true)} title="Settings">
             Settings
           </button>
-          <button className="ghost" onClick={() => void client().auth.signOut()}>
+          <button className="ghost" onClick={() => void signOut()}>
             Sign out
           </button>
           <button
@@ -879,6 +1034,8 @@ function Shell({ email }: { email: string }) {
           </>
         )}
       </main>
+
+      <Toasts />
 
       {showHost && <HostDialog onClose={() => setShowHost(false)} />}
 
@@ -1312,8 +1469,8 @@ function ProjectRow({
               {
                 label: 'Close session',
                 danger: true,
-                detail:
-                  'Ends the agent and removes its worktree. Its branch is kept.',
+                detail: CLOSE_CHECKING,
+                confirmDetail: () => loadCloseDetail(project.id, session.tmux_session),
                 disabledReason:
                   session.is_mine || project.access === 'admin'
                     ? undefined
@@ -1453,6 +1610,36 @@ export function ProjectView({
       setBusy(false)
     }
   }
+
+  // Closing deletes the checkout, so it asks first and says what is kept —
+  // the bare button used to close on a single tap, which is a lot of work to
+  // lose to a thumb on the way to "window". When the server could not keep the
+  // uncommitted work, the same place asks whether to close anyway.
+  const [closing, setClosing] = useState<{
+    session: string
+    text: string
+    anyway: boolean
+  } | null>(null)
+  const askToClose = (name: string) => {
+    setClosing({ session: name, text: CLOSE_CHECKING, anyway: false })
+    void loadCloseDetail(project.id, name).then((text) =>
+      setClosing((current) =>
+        current?.session === name && !current.anyway ? { ...current, text } : current,
+      ),
+    )
+  }
+  const confirmClose = (name: string, force: boolean) =>
+    act(async () => {
+      try {
+        await api.deleteSession(project.id, name, force)
+      } catch (err) {
+        const question = force ? null : closeAnywayQuestion(err, name)
+        setClosing(question ? { session: name, text: question, anyway: true } : null)
+        if (!question) throw err
+        return
+      }
+      setClosing(null)
+    })
 
   // Replaced on every start, so it never describes some other session.
   const noteStart = (started: Session) => {
@@ -1781,7 +1968,10 @@ export function ProjectView({
             ) : (
               <div className="session-list">
                 {sessions.map((item) => (
-                  <div className="session-card" key={item.id}>
+                  <div
+                    className={`session-card${closing?.session === item.tmux_session ? ' closing' : ''}`}
+                    key={item.id}
+                  >
                     <button className="session-enter" onClick={() => onEnter(item.tmux_session)}>
                       <span className={`dot activity-${liveActivity(item)}`} />
                       <span className="session-name">{item.display_name ?? item.tmux_session}</span>
@@ -1852,12 +2042,27 @@ export function ProjectView({
                         className="ghost danger"
                         disabled={busy}
                         title="Close this session. Its branch is kept."
-                        onClick={() =>
-                          void act(() => api.deleteSession(project.id, item.tmux_session))
-                        }
+                        onClick={() => askToClose(item.tmux_session)}
                       >
                         close
                       </button>
+                    )}
+                    {closing?.session === item.tmux_session && (
+                      <div className="session-close-confirm">
+                        <span className="hint">{closing.text}</span>
+                        <span className="row-menu-confirm">
+                          <button
+                            className="danger"
+                            disabled={busy}
+                            onClick={() => void confirmClose(item.tmux_session, closing.anyway)}
+                          >
+                            {closing.anyway ? 'Close anyway' : 'Close session'}
+                          </button>
+                          <button disabled={busy} onClick={() => setClosing(null)}>
+                            Cancel
+                          </button>
+                        </span>
+                      </div>
                     )}
                   </div>
                 ))}

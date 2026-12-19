@@ -5,9 +5,20 @@ import {
   uploadSessionFile,
   type DiffLine,
   type FeedEvent,
+  type FeedQuestion,
   type Prompt,
   type TodoItem,
 } from '../lib/api'
+import { readDraft, writeDraft } from '../lib/feedDraft'
+import { keepFeedSocket } from '../lib/feedSocket'
+import { copyText } from '../lib/clipboard'
+import {
+  answersByCall,
+  diffForQuestion,
+  isChosen,
+  lastAsked,
+  planPreview,
+} from '../lib/feedContent'
 import { Markdown } from './Markdown'
 
 // Mirrors the backend's own limit (feed.py's and terminal.py's
@@ -16,6 +27,28 @@ import { Markdown } from './Markdown'
 // long an upload takes to fail.
 const MAX_ATTACHMENT_BYTES = 15 * 1024 * 1024
 const MAX_ATTACHMENT_MESSAGE = 'Attachments are limited to 15 MB.'
+
+// How long a Stop that went through, but was not seen to land, says
+// "Stopping…" before it can be pressed again. The server watches the terminal
+// go still after the Escape; when it does not see that, the agent may still be
+// at work, and a button stuck on "Stopping…" would leave no way to try again.
+const STOP_PENDING_MAX_MS = 10_000
+// How long a Stop that landed keeps the button away when nothing else says
+// the agent has started again. Only the polled feed relies on this: its
+// activity is the server's monitor's, which looks every 20 s, goes on calling
+// a still terminal "working" for 45 s, and cannot tell a turn started from the
+// terminal from the one just stopped. Long enough for that "working" to turn
+// "idle", which brings the button back to normal first.
+const STOP_LANDED_MAX_MS = 75_000
+// On the live feed, how long after the last change the socket reported the
+// terminal counts as still. The socket reads it every 1.5 s and reports each
+// change, and a working agent's spinner changes it on every read; this allows
+// for a read or two that came back slowly.
+const PANE_STILL_AFTER_MS = 5_000
+// A second tap on Stop this soon after the first is the same tap twice, not a
+// second request. Sent, it would come back refused (the server takes one Stop
+// per session every few seconds) and put an error under a Stop that worked.
+const STOP_TAP_GUARD_MS = 500
 
 interface Attachment {
   id: string
@@ -160,9 +193,11 @@ function attachSidechainThreads(events: FeedEvent[]): FeedListRow[] {
  * Folds a run of `TOOL_BURST_MIN_SIZE`+ plain tool calls into one collapsed
  * row. A call carrying a diff is never folded in — an Edit or Write worth
  * approving on its own merits must stay visible, not buried in a summary
- * someone has to expand to notice. A row already carrying a sidechain
- * thread is left alone too: it renders as its own `SubagentThread`, not a
- * plain tool line, so it shouldn't be swallowed into a burst summary either.
+ * someone has to expand to notice. A plan or a set of questions stays out
+ * for the same reason: each is a card to read before answering. A row
+ * already carrying a sidechain thread is left alone too: it renders as its
+ * own `SubagentThread`, not a plain tool line, so it shouldn't be swallowed
+ * into a burst summary either.
  */
 function groupToolBursts(rows: FeedListRow[]): FeedListRow[] {
   const out: FeedListRow[] = []
@@ -176,7 +211,7 @@ function groupToolBursts(rows: FeedListRow[]): FeedListRow[] {
     run = []
   }
   for (const row of rows) {
-    if (row.kind === 'event' && !row.thread && row.event.kind === 'tool' && !row.event.diff?.length) {
+    if (row.kind === 'event' && !row.thread && isPlainToolCall(row.event)) {
       run.push(row.event)
       continue
     }
@@ -185,6 +220,12 @@ function groupToolBursts(rows: FeedListRow[]): FeedListRow[] {
   }
   flush()
   return out
+}
+
+function isPlainToolCall(event: FeedEvent): boolean {
+  return (
+    event.kind === 'tool' && !event.diff?.length && !event.plan && !event.questions?.length
+  )
 }
 
 function formatEventTime(at: number): string {
@@ -227,9 +268,61 @@ export function Feed({
   // never available on the phone this view is mainly built for.
   const [justWentQuiet, setJustWentQuiet] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [message, setMessage] = useState('')
+  // The unsent message, kept in storage per session (see feedDraft.ts) so it
+  // survives switching sessions and the phone evicting the app. Reloaded
+  // during render when the session changes under a mounted Feed, so the
+  // first frame never shows the previous session's draft. Held together with
+  // the session it belongs to, so a send that finishes after a switch clears
+  // only its own. Someone who can only watch cannot send a draft, and on a
+  // shared device the one stored here may not be theirs, so it is not shown.
+  const draftKey = `${projectId}:${session}`
+  const storedDraft = () => (readOnly ? '' : readDraft(projectId, session))
+  const [draft, setDraft] = useState(() => ({ key: draftKey, text: storedDraft() }))
+  if (draft.key !== draftKey) setDraft({ key: draftKey, text: storedDraft() })
+  const message = draft.text
+  const setMessage = useCallback(
+    (text: string) => {
+      setDraft({ key: draftKey, text })
+      writeDraft(projectId, session, text)
+    },
+    [draftKey, projectId, session],
+  )
   const [sending, setSending] = useState(false)
   const [attachments, setAttachments] = useState<Attachment[]>([])
+  // Whether this session's harness has a key that stops it (the server says),
+  // whether a Stop is on its way or has not been seen to land yet, and
+  // whether one landed: the terminal went still after the Escape, so the work
+  // the button was for is over, whatever the activity goes on saying.
+  const [canInterrupt, setCanInterrupt] = useState(false)
+  const [stopping, setStopping] = useState(false)
+  const [stopLanded, setStopLanded] = useState(false)
+  const stopTappedAtRef = useRef(0)
+  // Live feed only: whether the terminal is changing now, as a working
+  // agent's spinner keeps it changing. The activity cannot say so in time:
+  // it calls a terminal "working" for 45 s after it last changed, so it would
+  // offer Stop for most of a minute after every turn, stopped or finished.
+  // Every "prompt" message the socket sends for a screen that moved is a
+  // change it saw, except the first on each connection, which is the terminal
+  // as it was found. After a
+  // Stop lands the count starts again too, so the stopped agent redrawing its
+  // screen once is not taken for it moving.
+  const [paneMoving, setPaneMoving] = useState(false)
+  const paneChangesRef = useRef(0)
+  const paneStillTimerRef = useRef<number | undefined>(undefined)
+  const resetPaneMotion = useCallback(() => {
+    paneChangesRef.current = 0
+    window.clearTimeout(paneStillTimerRef.current)
+    setPaneMoving(false)
+  }, [])
+  const notePaneChange = useCallback(() => {
+    paneChangesRef.current += 1
+    if (paneChangesRef.current < 2) return
+    setPaneMoving(true)
+    // Moving again after a Stop landed is a new turn, which can be stopped.
+    setStopLanded(false)
+    window.clearTimeout(paneStillTimerRef.current)
+    paneStillTimerRef.current = window.setTimeout(() => setPaneMoving(false), PANE_STILL_AFTER_MS)
+  }, [])
 
   const bottomRef = useRef<HTMLDivElement | null>(null)
   const scrollerRef = useRef<HTMLDivElement | null>(null)
@@ -238,7 +331,6 @@ export function Feed({
   // Only follow new output when the reader is already at the bottom; yanking
   // the view while someone is reading history is worse than a missed update.
   const pinnedRef = useRef(true)
-  const socketRef = useRef<WebSocket | null>(null)
   const disposedRef = useRef(false)
 
   // Object URLs are the browser's, not React's — they leak until revoked, so
@@ -324,6 +416,10 @@ export function Feed({
     disposedRef.current = false
     setEvents([])
     setPrompt(null)
+    setCanInterrupt(false)
+    setStopping(false)
+    setStopLanded(false)
+    resetPaneMotion()
     setAttachments((current) => {
       revokeAttachments(current)
       return []
@@ -331,32 +427,44 @@ export function Feed({
     pinnedRef.current = true
 
     let pollTimer: number | undefined
-    let reconnectTimer: number | undefined
     let quietTimer: number | undefined
-    let attempts = 0
+    let polling = false
+    // Moves on whenever polling starts or stops. A poll still in flight from
+    // an earlier round, which can outlive a stop and the start after it, sees
+    // that it is no longer wanted and neither applies its answer nor goes on
+    // polling beside the round that replaced it.
+    let pollRound = 0
     let cursor = ''
 
     /**
-     * Fallback for when a socket cannot be held open — a proxy that strips
-     * upgrades, or a flaky mobile connection. Slower, but the feed still works
-     * rather than sitting empty.
+     * Stands in while the socket is down for more than a moment — a proxy
+     * that strips upgrades, or a flaky mobile connection. Slower, but the
+     * feed still works rather than sitting empty. The socket keeps trying
+     * meanwhile, and the polling stops as soon as it is back.
      */
     const startPolling = () => {
-      setLive(false)
+      if (polling) return
+      polling = true
+      const round = ++pollRound
       setJustWentQuiet(true)
       window.clearTimeout(quietTimer)
       quietTimer = window.setTimeout(() => setJustWentQuiet(false), 4000)
       const tick = async () => {
-        if (disposedRef.current) return
+        if (disposedRef.current || round !== pollRound) return
         try {
           const page = await api.feed(projectId, session, cursor || undefined)
+          // The socket came back while this was in flight, and what it said
+          // is newer than this.
+          if (round !== pollRound) return
           cursor = page.cursor
           setAvailable(page.available)
+          setCanInterrupt(page.can_interrupt === true)
           setActivity(page.activity)
           setPrompt(page.prompt)
           setEvents((current) => merge(current, page.events))
           setError(null)
         } catch (err) {
+          if (round !== pollRound) return
           setError(err instanceof Error ? err.message : String(err))
         }
         pollTimer = window.setTimeout(tick, 3000)
@@ -364,76 +472,62 @@ export function Feed({
       void tick()
     }
 
-    const connect = async () => {
-      if (disposedRef.current) return
-      let socket: WebSocket
-      try {
-        socket = new WebSocket(await feedUrl(projectId, session))
-      } catch {
-        startPolling()
-        return
-      }
-      if (disposedRef.current) {
-        socket.close()
-        return
-      }
-      socketRef.current = socket
-
-      socket.onopen = () => {
-        attempts = 0
-        setLive(true)
-        setError(null)
-      }
-
-      socket.onmessage = (event) => {
-        try {
-          const msg = JSON.parse(event.data as string)
-          if (msg.type === 'page') {
-            setAvailable(msg.available ?? true)
-            setEvents(msg.events ?? [])
-          } else if (msg.type === 'events') {
-            setEvents((current) => merge(current, msg.events ?? []))
-          } else if (msg.type === 'prompt') {
-            setPrompt(msg.prompt ?? null)
-            if (msg.activity) setActivity(msg.activity)
-          } else if (msg.type === 'error') {
-            setError(msg.message)
-          }
-        } catch {
-          // A malformed frame is not worth tearing the feed down for.
-        }
-      }
-
-      socket.onclose = (closed) => {
-        setLive(false)
-        if (disposedRef.current) return
-        // 4xxx are our own refusals; retrying repeats the same answer.
-        if (closed.code >= 4000 && closed.code < 5000) {
-          if (closed.code === 4409) setAvailable(false)
-          return
-        }
-        attempts += 1
-        // After a couple of failures the socket is probably not going to
-        // work here at all; polling is better than an empty screen.
-        if (attempts >= 3) {
-          startPolling()
-          return
-        }
-        reconnectTimer = window.setTimeout(connect, 1000 * attempts)
-      }
+    const stopPolling = () => {
+      polling = false
+      pollRound += 1
+      window.clearTimeout(pollTimer)
     }
 
-    void connect()
+    const stopSocket = keepFeedSocket(() => feedUrl(projectId, session), {
+      onOpen: () => {
+        stopPolling()
+        setLive(true)
+        setError(null)
+      },
+      onMessage: (msg) => {
+        if (msg.type === 'page') {
+          setAvailable((msg.available as boolean | undefined) ?? true)
+          setCanInterrupt(msg.can_interrupt === true)
+          // The terminal as this connection found it: not a change.
+          resetPaneMotion()
+          setEvents((msg.events as FeedEvent[] | undefined) ?? [])
+          // So polling, if the socket drops again, carries on from here.
+          if (typeof msg.cursor === 'string') cursor = msg.cursor
+        } else if (msg.type === 'events') {
+          setEvents((current) => merge(current, (msg.events as FeedEvent[] | undefined) ?? []))
+        } else if (msg.type === 'prompt') {
+          setPrompt((msg.prompt as Prompt | null | undefined) ?? null)
+          if (typeof msg.activity === 'string') setActivity(msg.activity)
+          // A server that judged the same screen afresh (working turning idle
+          // as it stays still) says the screen did not move. Older servers
+          // sent a frame only when it had, and do not say.
+          if (msg.pane_changed !== false) notePaneChange()
+        } else if (msg.type === 'error') {
+          setError(String(msg.message))
+        }
+      },
+      onDown: (failures) => {
+        setLive(false)
+        // One drop is usually a blip the next try fixes. After a few in a
+        // row, polling is better than a screen that is quietly out of date.
+        if (failures >= 3) startPolling()
+      },
+      onRefused: (code) => {
+        setLive(false)
+        if (code === 4409) setAvailable(false)
+      },
+      // As the feed always has: with no socket to be had at all, poll at once.
+      onUnavailable: startPolling,
+    })
 
     return () => {
       disposedRef.current = true
-      window.clearTimeout(pollTimer)
-      window.clearTimeout(reconnectTimer)
+      stopSocket()
+      stopPolling()
       window.clearTimeout(quietTimer)
-      socketRef.current?.close()
-      socketRef.current = null
+      resetPaneMotion()
     }
-  }, [projectId, session, running, revokeAttachments])
+  }, [projectId, session, running, revokeAttachments, resetPaneMotion, notePaneChange])
 
   useEffect(() => {
     if (pinnedRef.current) bottomRef.current?.scrollIntoView({ block: 'end' })
@@ -456,17 +550,16 @@ export function Feed({
   }, [message])
 
   const send = useCallback(
-    async (text: string, withAttachments: Attachment[] = []) => {
+    async (text: string, withAttachments: Attachment[] = [], label?: string): Promise<boolean> => {
       const paths = withAttachments.filter((a) => a.path).map((a) => a.path as string)
-      if (!text.trim() && paths.length === 0) return
+      if (!text.trim() && paths.length === 0) return false
       // A path per line ahead of the message, same as pasting one in by hand —
       // the harness reads it with its own Read tool, no special syntax needed.
       const body = [...paths, text.trim()].filter(Boolean).join('\n')
       setSending(true)
       setError(null)
       try {
-        await api.answerFeed(projectId, body, session)
-        setMessage('')
+        await api.answerFeed(projectId, body, session, label)
         if (withAttachments.length) {
           revokeAttachments(withAttachments)
           setAttachments([])
@@ -474,8 +567,12 @@ export function Feed({
         // The stream will report the result; clearing the prompt immediately
         // stops a tapped button sitting there looking unresponsive.
         setPrompt(null)
+        // Whatever this sets going is new work, which Stop is for.
+        setStopLanded(false)
+        return true
       } catch (err) {
         setError(err instanceof Error ? err.message : String(err))
+        return false
       } finally {
         setSending(false)
       }
@@ -483,11 +580,97 @@ export function Feed({
     [projectId, session, revokeAttachments],
   )
 
+  // Sending what was typed is what clears the draft. Tapping an option does
+  // not, so a message started before a question appeared is still there once
+  // the question has been answered.
+  //
+  // The stored copy goes as the send starts, not once it lands. A phone can
+  // put the app away after the message has reached the agent but before the
+  // answer is back, and a draft still there when it reopened would look
+  // unsent and be sent twice. It is put back if the send fails.
+  const sendMessage = useCallback(async () => {
+    const key = draftKey
+    const text = message
+    writeDraft(projectId, session, '')
+    if (await send(text, attachments)) {
+      setDraft((current) => (current.key === key ? { key, text: '' } : current))
+    } else {
+      writeDraft(projectId, session, text)
+    }
+  }, [send, message, attachments, draftKey, projectId, session])
+
+  // Esc in the terminal, pressed from here. The server decides whether it is
+  // safe to send — not while a question is showing, not to an agent that has
+  // already stopped, not twice in a row — so this only has to keep one tap
+  // from becoming two requests, and say "Stopping…" until it shows.
+  const stop = useCallback(async () => {
+    const now = Date.now()
+    if (now - stopTappedAtRef.current < STOP_TAP_GUARD_MS) return
+    stopTappedAtRef.current = now
+    setStopping(true)
+    setError(null)
+    try {
+      const result = await api.interruptFeed(projectId, session)
+      if (result?.stopped) {
+        setStopping(false)
+        setStopLanded(true)
+        resetPaneMotion()
+      }
+    } catch (err) {
+      setStopping(false)
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }, [projectId, session, resetPaneMotion])
+
+  // Once the activity changes, whatever it changes to, the work the button
+  // was for is over, and whatever comes next is judged afresh.
+  useEffect(() => {
+    setStopping(false)
+    setStopLanded(false)
+  }, [activity])
+
+  useEffect(() => {
+    if (!stopping) return
+    const timer = window.setTimeout(() => setStopping(false), STOP_PENDING_MAX_MS)
+    return () => window.clearTimeout(timer)
+  }, [stopping])
+
+  useEffect(() => {
+    if (!stopLanded) return
+    const timer = window.setTimeout(() => setStopLanded(false), STOP_LANDED_MAX_MS)
+    return () => window.clearTimeout(timer)
+  }, [stopLanded])
+
+  // Only someone who could type here, and only while the agent is working on
+  // something: a question on screen takes Esc as its answer ("No"), so Stop
+  // goes the moment one appears. On the live feed, working means the terminal
+  // is changing now, which is also what the server checks before it sends.
+  const showStop =
+    !readOnly &&
+    running &&
+    canInterrupt &&
+    !prompt &&
+    activity === 'working' &&
+    !stopLanded &&
+    (!live || paneMoving)
+
+  // Whatever hid the button also ends a "Stopping…" that was never confirmed,
+  // so the next time it shows it can be pressed.
+  useEffect(() => {
+    if (!showStop) setStopping(false)
+  }, [showStop])
+
   // An edit awaiting approval: show its diff with the question, so the answer
-  // is made on the change rather than on a file name.
-  const pendingDiff = prompt
-    ? [...events].reverse().find((e) => e.kind === 'tool' && e.diff?.length)
-    : undefined
+  // is made on the change rather than on a file name. Only when the question
+  // is about that edit (see `diffForQuestion`): under any other question the
+  // newest diff is an unrelated one, already applied.
+  // Not under a list picked by highlight (folder trust and the like): those
+  // are never about an edit.
+  const pendingDiff =
+    prompt && !prompt.context ? diffForQuestion(prompt.question, events) : undefined
+
+  // The answers to each question card, which arrive on a later result.
+  const answers = useMemo(() => answersByCall(events), [events])
 
   // Sidechain runs are paired with the Task call that spawned them, then a
   // stamp is inserted before a real time gap, then a run of plain tool
@@ -515,11 +698,9 @@ export function Feed({
   // What you last asked for, pinned above the scroll so it survives being
   // buried under everything the agent did in response — the terminal has no
   // equivalent (there's nothing to pin above a real PTY), which is exactly
-  // why this exists here instead.
-  const lastUserMessage = useMemo(
-    () => [...events].reverse().find((e) => e.kind === 'user'),
-    [events],
-  )
+  // why this exists here instead. Harness notes, compactions and commands
+  // that only change a setting never take it over (see `lastAsked`).
+  const lastUserMessage = useMemo(() => lastAsked(events), [events])
   const scrollToEvent = useCallback((id: string) => {
     document.getElementById(`feed-event-${id}`)?.scrollIntoView({ block: 'start' })
   }, [])
@@ -569,7 +750,7 @@ export function Feed({
               </div>
             ) : (
               <div key={row.event.id} id={`feed-event-${row.event.id}`}>
-                <FeedRow event={row.event} agent={agent} />
+                <FeedRow event={row.event} agent={agent} answered={answers.get(row.event.id)} />
               </div>
             ),
           )
@@ -592,6 +773,11 @@ export function Feed({
             />
           )}
           <div className="feed-question">{prompt.question}</div>
+          {prompt.context && (
+            // The rest of what the screen says: for folder trust, what the
+            // folder pre-approves and that yes trusts the whole repository.
+            <pre className="feed-prompt-context">{prompt.context}</pre>
+          )}
           {prompt.terminal_only && (
             // Picked with the arrow keys; anything sent from here would land
             // with an Enter on whatever is highlighted, so it is refused.
@@ -608,7 +794,9 @@ export function Feed({
                     ? "This session belongs to someone else — only they can answer"
                     : undefined
                 }
-                onClick={() => (readOnly ? onRefusedInput?.() : void send(option.key))}
+                onClick={() =>
+                  readOnly ? onRefusedInput?.() : void send(option.key, [], option.label)
+                }
               >
                 <span className="feed-option-key">{option.key}</span>
                 {option.label}
@@ -623,7 +811,7 @@ export function Feed({
         onSubmit={(e) => {
           e.preventDefault()
           if (readOnly) onRefusedInput?.()
-          else void send(message, attachments)
+          else void sendMessage()
         }}
         onDragOver={(e) => {
           if (!readOnly) e.preventDefault()
@@ -719,7 +907,7 @@ export function Feed({
               }
               if (!running || sending || prompt || attachments.some((a) => a.uploading)) return
               if (!message.trim() && attachments.length === 0) return
-              void send(message, attachments)
+              void sendMessage()
             }}
             onPaste={(e) => {
               if (readOnly) return
@@ -743,6 +931,20 @@ export function Feed({
             onClick={() => readOnly && onRefusedInput?.()}
             disabled={!running || sending || !!prompt}
           />
+          {showStop && (
+            // Before Send, not after: when it goes, the message box grows
+            // into its place and Send stays put, so a late second tap lands
+            // on the box rather than sending whatever is typed in it.
+            <button
+              type="button"
+              className="danger"
+              title="Stop what it is doing, as Esc in the terminal would"
+              disabled={stopping}
+              onClick={() => void stop()}
+            >
+              {stopping ? 'Stopping…' : 'Stop'}
+            </button>
+          )}
           <button
             className="primary"
             type="submit"
@@ -902,6 +1104,111 @@ function Screenshot({
       <span className="disclose" aria-hidden="true" />
       <img className="feed-screenshot-img" src={src} alt="Screenshot from the agent's browser" />
     </button>
+  )
+}
+
+/** Non-blank lines a collapsed plan shows: enough to see its shape. */
+const PLAN_PREVIEW_LINES = 10
+
+/**
+ * A plan the agent asks to have approved, readable before it is approved.
+ *
+ * Collapsed to its first lines, because a plan runs to pages and this is a
+ * phone screen, and expanded in place like a diff. Copy takes the whole plan
+ * as the markdown it was written in. Read-only: it is approved or not with
+ * the question's own buttons, exactly as before.
+ */
+function PlanCard({ plan, dim }: { plan: string; dim: string }) {
+  const [open, setOpen] = useState(false)
+  const [copied, setCopied] = useState(false)
+  const preview = useMemo(() => planPreview(plan, PLAN_PREVIEW_LINES), [plan])
+
+  useEffect(() => {
+    if (!copied) return
+    const timer = window.setTimeout(() => setCopied(false), 2000)
+    return () => window.clearTimeout(timer)
+  }, [copied])
+
+  return (
+    <div className={`feed-row feed-plan${dim}`}>
+      <div className="feed-plan-head">
+        <span className="feed-plan-label">Plan</span>
+        <button
+          type="button"
+          className="feed-plan-copy"
+          onClick={() => void copyText(plan).then(setCopied)}
+        >
+          {copied ? 'Copied' : 'Copy'}
+        </button>
+      </div>
+      <div className="feed-plan-body">
+        <Markdown text={open || !preview.more ? plan : preview.text} />
+      </div>
+      {preview.more && (
+        <button
+          type="button"
+          className={`feed-plan-toggle${open ? ' open' : ''}`}
+          onClick={() => setOpen((v) => !v)}
+        >
+          <span className="disclose" aria-hidden="true" />
+          {open ? 'Collapse plan' : 'Expand plan'}
+        </button>
+      )}
+    </div>
+  )
+}
+
+/**
+ * Questions the agent asked with options to pick from, each option with the
+ * description the terminal shows under it; the prompt's own buttons carry
+ * only a shortened label. Read-only: answering stays on those buttons. Once
+ * the answers arrive the picked options are marked and the answer is shown
+ * as given, which also covers one typed instead of picked.
+ */
+function QuestionCard({
+  questions,
+  answered,
+  dim,
+}: {
+  questions: FeedQuestion[]
+  answered?: FeedQuestion[]
+  dim: string
+}) {
+  return (
+    <div className={`feed-row feed-ask${dim}`}>
+      {questions.map((q, index) => {
+        const answer = answered?.find((a) => a.question === q.question)?.answer ?? null
+        const header = [q.header, q.multi_select ? 'pick any' : ''].filter(Boolean).join(' · ')
+        return (
+          <div key={index} className="feed-ask-question">
+            {header && <div className="feed-ask-header">{header}</div>}
+            <div className="feed-ask-text">{q.question}</div>
+            <ol className="feed-ask-options">
+              {q.options.map((option, i) => {
+                const chosen = isChosen(option.label, answer, q.multi_select)
+                return (
+                  <li key={i} className={`feed-ask-option${chosen ? ' chosen' : ''}`}>
+                    <span className="feed-ask-option-label">
+                      {chosen && <span className="sr-only">Picked: </span>}
+                      {option.label}
+                    </span>
+                    {option.description && (
+                      <span className="feed-ask-option-description">{option.description}</span>
+                    )}
+                  </li>
+                )
+              })}
+            </ol>
+            {answer !== null && (
+              <div className="feed-ask-answer">
+                <span className="feed-ask-answer-label">Answer</span>
+                {answer}
+              </div>
+            )}
+          </div>
+        )
+      })}
+    </div>
   )
 }
 
@@ -1074,6 +1381,7 @@ export function FeedRow({
   event,
   suppressSidechainDim = false,
   agent = 'Claude',
+  answered,
 }: {
   event: FeedEvent
   /** True only from inside a `SubagentThread` — its own wrapper already
@@ -1083,10 +1391,40 @@ export function FeedRow({
   suppressSidechainDim?: boolean
   /** Who the agent's own rows are from. See `Feed`'s prop of the same name. */
   agent?: string
+  /** For a question card: the same questions with their answers, once given. */
+  answered?: FeedQuestion[]
 }) {
   const dim = event.sidechain && !suppressSidechainDim ? ' sidechain' : ''
 
+  if (event.kind === 'command') {
+    // Typed at the harness's own prompt rather than asked of the agent: a
+    // small chip, not a "You" message.
+    return (
+      <div className={`feed-row feed-command${dim}`}>
+        <span className="feed-command-chip" title="Run at the agent's own prompt">
+          {event.text}
+        </span>
+      </div>
+    )
+  }
+
+  if (event.kind === 'compaction') {
+    // Above this line the agent has only a summary to go on, which is worth
+    // knowing when it seems to have forgotten something.
+    return <div className={`feed-compaction${dim}`}>{event.text}</div>
+  }
+
+  if (event.kind === 'system') {
+    return <div className={`feed-row feed-note${dim}`}>{event.text}</div>
+  }
+
   if (event.kind === 'tool') {
+    if (event.plan) {
+      return <PlanCard plan={event.plan} dim={dim} />
+    }
+    if (event.questions?.length) {
+      return <QuestionCard questions={event.questions} answered={answered} dim={dim} />
+    }
     if (event.diff?.length) {
       return (
         <div className={`feed-row${dim}`}>

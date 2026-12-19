@@ -88,10 +88,10 @@ subscription behind them — that is a licensing question before it is a billing
 one, and "whose account is this running on" should never be ambiguous.
 
 So a session belongs to exactly one person, a project may hold several, and the
-rule is simply: **you drive your own sessions and may watch anyone's.** Typing
-into someone else's is refused, because their harness is authenticated as them.
+rule is simply: **you drive your own sessions and may watch anyone's.** Moonphase
+refuses to type into someone else's, because their harness is authenticated as them.
 
-Isolation is by `HOME`. Each session gets `/home/dev/sessions/<name>/`, which is
+Separation is by `HOME`. Each session gets `/home/dev/sessions/<name>/`, which is
 enough to separate a harness's credentials, settings, history and transcripts
 *and* `~/.gitconfig` in one move — without depending on any particular tool
 honouring any particular override variable. (Claude Code has no
@@ -100,6 +100,16 @@ harness that will ever exist.) `git config` runs with `GIT_CONFIG_GLOBAL`
 pointed there rather than `--global`, which would resolve to the container's
 shared home and let the last session to start decide who everybody commits as.
 
+Separate is not the same as private. Every session in a project runs as the same
+Linux user, `dev`, with passwordless `sudo`, on one tmux server and one network.
+A `HOME` of its own keeps one session's credentials from overwriting another's,
+but anyone who can type into any session in the project, and any agent running
+there, can read the other sessions' credentials and `tmux send-keys` into them.
+The refusal above is enforced by Moonphase's API, not by the container. Separate
+projects keep people's credentials apart, though projects on one server still
+share a network — see
+[what a shared project does not separate](../guides/sharing.md#what-a-shared-project-does-not-separate).
+
 Each session also gets a **git worktree** at `<home>/work`, on a branch named
 `moonphase/<session>`. `/workspace` stays the repository. Two agents editing one
 checkout would overwrite each other mid-thought and the damage would be
@@ -107,6 +117,41 @@ invisible until something failed to build; with worktrees, sharing work is a
 merge, which is a problem git already solved. Closing a session removes its
 checkout and keeps its branch, because that branch may hold the only copy of
 something.
+
+What the session had not committed is kept too. Before the checkout goes, its
+staged, unstaged and new files are snapshotted to a hidden ref,
+`refs/moonphase/closed/<session>` — never to the branch, where they would be
+pushed and land in a pull request nobody chose to make. Open a session with the
+same name again and they come back as uncommitted changes, and the app says so.
+If the branch has moved on so far that they no longer apply cleanly, they are
+left out rather than half-applied, kept as `refs/moonphase/kept/<session>/<id>`,
+and the app gives that name;
+`git diff-tree -p --binary --full-index <ref>^ <ref> | git apply --3way` in the
+session's terminal brings them in by hand, with conflict markers where the
+branch changed the same lines. The same happens when the session's branch was
+deleted in between (after its pull request merged, say): the new session starts
+on a new branch, the old snapshot is set aside rather than ever put back on it,
+and the app says where. Files `.gitignore` covers — `.env`, `node_modules`,
+build output — are not kept, and the close confirmation says so along with how
+many files it will keep.
+
+A git repository inside the checkout — something the agent cloned into it, or a
+submodule with changes — is not kept either: git records only which commit it
+is on, not its files. The confirmation names it instead of counting it as kept,
+and closing asks before deleting it; **Close anyway** keeps everything else.
+
+All of `/workspace/.git` is shared by every session's checkout, so a snapshot
+over 50 MB — a dataset or build directory nobody ignored, usually — is not
+taken unasked: the app says how much there is and asks whether to close anyway,
+which deletes it. Closing is refused the same way if git cannot save the work
+at all, such as a file or directory it cannot read because the agent created
+it with `sudo`. All of this is checked before the agent is stopped, so a
+refusal leaves the session running as it was. A server that cannot be reached
+at the time, or a project that is stopped, still lets the session go, touching
+nothing on disk (the confirmation says so); the folder it leaves is a leftover,
+and cleaning up leftovers starts the container and snapshots each checkout the
+same way first, keeping (and listing) any folder whose work it could not save
+until you choose **Delete anyway**.
 
 A new session starts from origin's current tip of the branch you picked — or,
 with none picked, of the branch `/workspace` is on — fetched at that moment.
@@ -190,4 +235,24 @@ technically a recovery and practically a loss.
 Resuming is asked of the harness rather than assumed: `launch_spec(resume=...)`
 is part of the seam, and an agent that cannot resume ignores it and starts
 normally.
+
+A resumed conversation then waits. A Claude Code agent that was halfway
+through something is told to carry on only for a person who turned on
+**Continue interrupted work after a restart** (Settings → Claude Code). The
+monitor remembers which sessions were working when they went missing, starts
+them with `--continue`, and once two sweeps in a row find Claude Code's input
+box showing, empty, under the same conversation, types one message asking it
+to carry on and to check first that the step the restart cut off did not
+already take effect. Typing any sooner would land on whatever Claude Code
+shows while it starts, and a step repeated blindly can push or migrate twice.
+
+Every sign that a person is around gives the message up rather than delaying
+it, because a "carry on" arriving after their own instruction would contradict
+it: a question on screen, anything typed in the box, the conversation moving
+on, or the person restarting or resuming the session themselves (which moves
+the session's `started_at`; the monitor's own resume does not). So does age: a
+session last seen working more than half an hour earlier, or one in a project
+the monitor had to record as stopped, which comes back only when someone
+presses Start. See
+[After a server restart](../guides/configuring-claude.md#after-a-server-restart).
 

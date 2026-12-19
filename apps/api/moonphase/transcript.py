@@ -61,11 +61,37 @@ class TodoItem:
 
 
 @dataclass
+class QuestionOption:
+    label: str
+    description: str = ""
+
+
+@dataclass
+class Question:
+    """One question the agent put to the person, with the options it offered."""
+
+    question: str
+    # The short tag the harness shows above the question ("Auth method").
+    header: str = ""
+    multi_select: bool = False
+    options: list[QuestionOption] = field(default_factory=list)
+    # Only on the copy a result carries: what was picked, or typed instead.
+    answer: str | None = None
+
+
+@dataclass
 class TranscriptEvent:
     """One thing that happened, normalised across harnesses."""
 
     id: str
-    # user | assistant | thinking | tool | result | system
+    # user | assistant | thinking | tool | result | system | command | compaction
+    #
+    # `system` is a note from the harness itself (a background task finished,
+    # the person interrupted), `command` a command the person ran at the
+    # harness's own prompt (`/compact`, `! git status`), and `compaction` the
+    # point where the harness summarised the conversation to make room. All
+    # three used to arrive as `user`, which they are not: nobody typed them as
+    # a request.
     kind: str
     text: str = ""
     at: str | None = None
@@ -87,6 +113,12 @@ class TranscriptEvent:
     # A TodoWrite call's own checklist, so the feed can pin the current plan
     # instead of showing this as a blank tool call.
     todos: list[TodoItem] | None = None
+    # A plan the agent asks to have approved (Claude Code's ExitPlanMode), as
+    # the markdown it wrote. A one-line summary of a plan cannot be judged.
+    plan: str | None = None
+    # Questions the agent asked with options to pick from. On the call, as
+    # asked; on its result, the same questions with `answer` filled in.
+    questions: list[Question] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
