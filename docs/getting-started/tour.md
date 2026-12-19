@@ -122,4 +122,6 @@ on how you pay: a subscription gets its limit window, an API key gets the bill.
 The **Share** button on a server or a project. Give someone access by email — the grant
 waits for them if they have not signed up yet.
 
-Sharing a project never shares the account behind it. [Guide →](../guides/sharing.md)
+Moonphase never starts your session on someone else's account, but everyone in a project
+shares one container and can reach each other's sessions, so share with people you trust.
+[Guide →](../guides/sharing.md)

@@ -193,5 +193,11 @@ async def share_port(
 async def unshare_port(
     project_id: UUID, port: int, principal: Principal = Depends(current_principal)
 ) -> None:
-    del principal
+    # The tunnel registry is in memory, so row-level security never sees this
+    # and the check has to be made here. Without it any signed-in account that
+    # knew a project's id could close its public links.
+    try:
+        await runtime.load_project_context(principal.claims, project_id, require=CAN_CONTROL)
+    except NotFound as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     await preview.registry.close(str(project_id), port)

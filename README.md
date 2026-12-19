@@ -114,14 +114,21 @@ can bootstrap, test, delete, or decide who else gets in.
 
 ### Sessions are individual
 
-Sharing a project never shares the Claude subscription behind it. A session belongs to
-one person, a project can hold several, and **you drive your own and may watch anyone's**.
+Moonphase never starts your session on somebody else's Claude subscription. A session
+belongs to one person, a project can hold several, and **you drive your own and may watch
+anyone's**.
 
 Each session gets its own `HOME` inside the container — its own credentials, settings,
 history and git identity — and its own **git worktree** on branch `moonphase/<session>`.
 So two people work the same repository without their agents overwriting each other, and
-merging is ordinary git. Commits carry the right author. Nobody's work ever runs on
-somebody else's account.
+merging is ordinary git. Commits carry the right author. Moonphase never runs anyone's
+work on somebody else's account.
+
+Separate is not private. Every session in a project runs as the same Linux user, `dev`,
+with passwordless `sudo`, on one tmux server and one network, so anyone who can use the
+project, and any agent in it, can read the other sessions' credentials and type into
+them. Share a project only with people you would trust with your account; see
+[what a shared project does not separate](https://co-engineering.github.io/moonphase/guides/sharing/#what-a-shared-project-does-not-separate).
 
 ## Architecture
 

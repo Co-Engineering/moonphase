@@ -70,7 +70,10 @@ told about it:
   README clones without a second credential
 
 Each of those is written into the session's own `HOME`, so two people working in
-one project push as themselves and neither can use the other's token.
+one project push as themselves. That keeps the tokens apart, not secret: every
+session in a project runs as the same user, so anyone using the project, or their
+agent, can read your token — see
+[sharing](sharing.md#what-a-shared-project-does-not-separate).
 
 ## Cloning a repository into a project
 

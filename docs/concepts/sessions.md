@@ -88,10 +88,10 @@ subscription behind them — that is a licensing question before it is a billing
 one, and "whose account is this running on" should never be ambiguous.
 
 So a session belongs to exactly one person, a project may hold several, and the
-rule is simply: **you drive your own sessions and may watch anyone's.** Typing
-into someone else's is refused, because their harness is authenticated as them.
+rule is simply: **you drive your own sessions and may watch anyone's.** Moonphase
+refuses to type into someone else's, because their harness is authenticated as them.
 
-Isolation is by `HOME`. Each session gets `/home/dev/sessions/<name>/`, which is
+Separation is by `HOME`. Each session gets `/home/dev/sessions/<name>/`, which is
 enough to separate a harness's credentials, settings, history and transcripts
 *and* `~/.gitconfig` in one move — without depending on any particular tool
 honouring any particular override variable. (Claude Code has no
@@ -99,6 +99,16 @@ honouring any particular override variable. (Claude Code has no
 harness that will ever exist.) `git config` runs with `GIT_CONFIG_GLOBAL`
 pointed there rather than `--global`, which would resolve to the container's
 shared home and let the last session to start decide who everybody commits as.
+
+Separate is not the same as private. Every session in a project runs as the same
+Linux user, `dev`, with passwordless `sudo`, on one tmux server and one network.
+A `HOME` of its own keeps one session's credentials from overwriting another's,
+but anyone who can type into any session in the project, and any agent running
+there, can read the other sessions' credentials and `tmux send-keys` into them.
+The refusal above is enforced by Moonphase's API, not by the container. Separate
+projects keep people's credentials apart, though projects on one server still
+share a network — see
+[what a shared project does not separate](../guides/sharing.md#what-a-shared-project-does-not-separate).
 
 Each session also gets a **git worktree** at `<home>/work`, on a branch named
 `moonphase/<session>`. `/workspace` stays the repository. Two agents editing one
