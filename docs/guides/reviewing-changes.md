@@ -32,10 +32,12 @@ A file the agent moved shows as `MV` with both names, `old/name.py → new/name.
 opens to whatever changed in it on the way, even when it was moved with plain `mv` rather
 than `git mv`.
 
-!!! note "Lots of new files"
-    New files are read every time the view refreshes, so there is a limit: more than
-    2,000 of them, or more than 32 MB between them, and they are listed without their
-    lines, with a note saying so. That is usually a build directory, a virtual
+!!! note "Large and lots of new files"
+    New files are read every time the view refreshes, so there are limits. A single new
+    file over 1 MB, such as a compiled binary, a database or a download, is listed
+    without its lines, and does not count against the others. Beyond that, more than
+    2,000 new files, or more than 32 MB between them, and they are all listed without
+    their lines, with a note saying so. That is usually a build directory, a virtual
     environment or a download that is not in `.gitignore`; ignoring it brings the lines
     back for everything else. Files git already tracks are always diffed.
 
@@ -55,7 +57,11 @@ the cap is hit the view says so rather than quietly showing you a fraction:
 
 > The patch was cut short — this is a large change. Open the session to see all of it.
 
-The file list and the counts are always complete; only the patch body is bounded.
+The file list and the counts are always complete; only the patch body is bounded. What
+fits is chosen so the part most worth reading comes first: edits to files that already
+existed, then new files, then the old contents of deleted ones. A lockfile that
+`npm install` just wrote cannot crowd out the one-line fix in `src/`. A file the patch
+did not reach says so when you open it, rather than claiming it has no diff.
 
 ## Refreshing
 

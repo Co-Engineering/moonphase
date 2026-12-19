@@ -19,7 +19,9 @@ class _FakeConn:
 
     calls: list[tuple[str, str | None]] = field(default_factory=list)
 
-    async def run(self, command: str, check: bool = False, input: str | None = None):
+    async def run(
+        self, command: str, check: bool = False, input: str | None = None, **_: object
+    ):
         self.calls.append((command, input))
         return _FakeResult()
 
@@ -133,7 +135,9 @@ class _FakeExecConn:
     exit_status: int = 0
     calls: list[str] = field(default_factory=list)
 
-    async def run(self, command: str, check: bool = False, input: str | None = None):
+    async def run(
+        self, command: str, check: bool = False, input: str | None = None, **_: object
+    ):
         self.calls.append(command)
         return _FakeResult(exit_status=self.exit_status, stdout=self.stdout)
 

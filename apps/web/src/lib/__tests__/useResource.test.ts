@@ -115,6 +115,49 @@ describe('useResource polling', () => {
     expect(fetcher).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps polling while hidden when the caller still needs the answer', async () => {
+    // The sound alert acts on the session list with nobody looking, and the
+    // desktop app has no push to cover for it while its window is minimised.
+    const fetcher = vi.fn(async () => 'data')
+    renderHook(() => useResource(fetcher, [], { pollMs: 1000, pollWhileHidden: () => true }))
+    await settle()
+
+    act(() => setHidden(true))
+    await settle(3000)
+
+    expect(fetcher).toHaveBeenCalledTimes(4)
+  })
+
+  it('asks whether to keep polling at the moment the page hides', async () => {
+    // So turning the sound alert off, or on, applies the next time the window
+    // goes out of sight, without the poll having to be set up again.
+    let keep = false
+    const fetcher = vi.fn(async () => 'data')
+    renderHook(() => useResource(fetcher, [], { pollMs: 1000, pollWhileHidden: () => keep }))
+    await settle()
+
+    act(() => setHidden(true))
+    await settle(3000)
+    expect(fetcher).toHaveBeenCalledTimes(1)
+
+    act(() => setHidden(false))
+    await settle()
+    keep = true
+    act(() => setHidden(true))
+    await settle(2000)
+
+    expect(fetcher).toHaveBeenCalledTimes(4)
+  })
+
+  it('polls from the start when opened hidden and told to keep going', async () => {
+    hidden = true
+    const fetcher = vi.fn(async () => 'data')
+    renderHook(() => useResource(fetcher, [], { pollMs: 1000, pollWhileHidden: () => true }))
+    await settle(2000)
+
+    expect(fetcher).toHaveBeenCalledTimes(3)
+  })
+
   it('leaves a resource that does not poll alone', async () => {
     const fetcher = vi.fn(async () => 'data')
     renderHook(() => useResource(fetcher, []))

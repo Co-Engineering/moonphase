@@ -16,8 +16,10 @@ import subprocess
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from types import SimpleNamespace
+from typing import Any, cast
 
+import asyncssh
 import pytest
 
 from moonphase import changes, queries, runtime, ssh
@@ -78,15 +80,26 @@ class Repo:
             for f in d.iterdir()
         }
 
-    def changes(self, workdir: Path | None = None) -> changes.Changes:
+    def changes(
+        self,
+        workdir: Path | None = None,
+        *,
+        limit: int | None = None,
+        env: dict[str, str] | None = None,
+    ) -> changes.Changes:
         result = subprocess.run(
-            ["sh", "-c", changes._script(str(workdir or self.path), changes.MAX_PATCH_BYTES)],
-            env=self.env,
+            [
+                "sh",
+                "-c",
+                changes._script(str(workdir or self.path), limit or changes.MAX_PATCH_BYTES),
+            ],
+            env={**self.env, **(env or {})},
             capture_output=True,
-            text=True,
             check=True,
         )
-        return changes.parse(result.stdout)
+        # Decoded as ssh.run decodes what comes back over SSH: anything that is
+        # not UTF-8 becomes a replacement character rather than an error.
+        return changes.parse(result.stdout.decode("utf-8", "replace"))
 
 
 @pytest.fixture
@@ -274,6 +287,198 @@ def test_paths_are_matched_from_the_top_even_when_the_session_works_lower_down(
 
     assert [f.path for f in found.files] == ["pkg/new.py"]
     assert found.files[0].added == 1
+
+
+# --- large new files --------------------------------------------------------------
+
+
+@needs_git
+def test_one_large_new_file_does_not_cost_the_others_their_lines(
+    repo: Repo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`go build` leaves a binary of tens of megabytes in the repository root.
+    Counted towards the total, it alone put every new file the agent wrote back
+    to "new, 0 lines"."""
+    monkeypatch.setattr(changes, "MAX_UNTRACKED_FILE_BYTES", 1_000)
+    monkeypatch.setattr(changes, "MAX_UNTRACKED_BYTES", 2_000)
+    repo.write("server", "x" * 5_000 + "\n")
+    repo.write("main.go", "package main\n")
+
+    found = repo.changes()
+
+    files = _by_path(found)
+    assert found.untracked_capped is False
+    assert (files["main.go"].status, files["main.go"].added) == ("untracked", 1)
+    assert (files["server"].status, files["server"].added) == ("untracked", 0)
+    assert "+package main" in found.patch
+    assert "diff --git a/server" not in found.patch
+
+
+@needs_git
+def test_a_large_file_is_left_out_by_its_exact_name_and_not_as_a_pattern(
+    repo: Repo, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Pathspecs are patterns unless told otherwise, and "out[1].txt" as a
+    pattern is "out1.txt": a different, small file that must keep its lines."""
+    monkeypatch.setattr(changes, "MAX_UNTRACKED_FILE_BYTES", 1_000)
+    repo.write("out[1].txt", "x\n" * 1_000)
+    repo.write("out1.txt", "small\n")
+
+    found = repo.changes()
+
+    files = _by_path(found)
+    assert files["out1.txt"].added == 1
+    assert files["out[1].txt"].added == 0
+
+
+# --- what the patch has room for ------------------------------------------------
+
+
+@needs_git
+def test_an_edit_is_shown_before_a_large_new_file_that_sorts_ahead_of_it(repo: Repo) -> None:
+    """`npm install` in a project with no lockfile writes one of several hundred
+    kilobytes. In path order it came before src/ and used the whole budget, and
+    the one-line edit that mattered showed as having no diff."""
+    repo.write("src/app.py", "print('hi')\n")
+    repo.git(repo.path, "add", "-A")
+    repo.git(repo.path, "commit", "-q", "-m", "app")
+    repo.write("src/app.py", "print('hello')\n")
+    repo.write("package-lock.json", '{"x": 1},\n' * 65_000)
+
+    found = repo.changes()
+
+    assert found.truncated is True
+    assert "+print('hello')" in found.patch
+    # Still counted, though its patch was cut.
+    assert _by_path(found)["package-lock.json"].added == 65_000
+
+
+@needs_git
+def test_new_files_are_shown_before_what_deleted_files_used_to_say(repo: Repo) -> None:
+    """A deleted fixture's patch is every line it had, which nobody reads. What
+    the agent wrote is the part to keep room for."""
+    repo.write("a_fixture.txt", "row\n" * 120_000)
+    repo.git(repo.path, "add", "-A")
+    repo.git(repo.path, "commit", "-q", "-m", "fixture")
+    (repo.path / "a_fixture.txt").unlink()
+    repo.write("z_new.py", "x = 1\n")
+
+    found = repo.changes()
+
+    assert found.truncated is True
+    assert "+x = 1" in found.patch
+    assert _by_path(found)["a_fixture.txt"].removed == 120_000
+
+
+@needs_git
+def test_a_change_that_fits_is_not_called_cut(repo: Repo) -> None:
+    repo.write("README.md", "hello\nagain\n")
+    repo.write("new.py", "x\n")
+
+    found = repo.changes()
+
+    assert found.truncated is False
+    assert "+again" in found.patch and "+x" in found.patch
+
+
+@needs_git
+def test_with_no_scratch_space_the_patch_still_comes_and_says_when_it_was_cut(
+    repo: Repo,
+) -> None:
+    """mktemp fails on a full disk, and then there is nowhere to keep the parts
+    of the patch. It comes in path order instead, still saying truthfully
+    whether it was cut."""
+    repo.write("README.md", "hello\nagain\n")
+    nowhere = {"TMPDIR": str(repo.path.parent / "missing")}
+
+    whole = repo.changes(env=nowhere)
+    cut = repo.changes(env=nowhere, limit=40)
+
+    assert whole.truncated is False and "+again" in whole.patch
+    assert cut.truncated is True
+    assert len(cut.patch.encode()) <= 40
+
+
+# --- bytes that are not UTF-8 ---------------------------------------------------
+
+
+@needs_git
+def test_a_new_file_saved_as_latin_1_is_listed_with_its_lines(repo: Repo) -> None:
+    """A CSV that Excel saved as Windows-1252, dropped into the session. Its
+    bytes reach the patch now that new files are diffed, and decoded strictly
+    they closed the SSH connection that every terminal on the server shared."""
+    (repo.path / "upload.csv").write_bytes(b"Ren\xe9,Z\xfcrich\n")
+
+    found = repo.changes()
+
+    upload = _by_path(found)["upload.csv"]
+    assert (upload.status, upload.added) == ("untracked", 1)
+    assert "+Ren�,Z�rich" in found.patch
+
+
+@needs_git
+def test_a_name_that_is_not_utf_8_is_the_same_in_the_list_and_the_patch(repo: Repo) -> None:
+    """A zip made on Windows names files in its own code page. With -z the name
+    arrives as raw bytes in every section, and it has to decode to one name in
+    all of them for its patch to be found."""
+    (repo.path / os.fsdecode(b"caf\xe9.txt")).write_bytes(b"bonjour\n")
+
+    found = repo.changes()
+
+    assert [(f.path, f.added) for f in found.files] == [("caf�.txt", 1)]
+    assert "diff --git a/caf�.txt b/caf�.txt" in found.patch
+
+
+@needs_git
+def test_a_patch_cut_inside_a_character_is_still_read_and_still_called_cut(
+    repo: Repo,
+) -> None:
+    """The budget is in bytes, so the cut can land between the two bytes of an
+    "é". Of two budgets a byte apart, one of them does."""
+    repo.write("notes.md", "é" * 5_000 + "\n")
+
+    for limit in (1_000, 1_001):
+        found = repo.changes(limit=limit)
+
+        assert found.truncated is True
+        assert found.patch.startswith("diff --git a/notes.md b/notes.md")
+
+
+class _AsyncsshLikeConnection:
+    """Decodes what a command printed as asyncssh does: with the encoding and
+    errors it is given, strictly unless told otherwise, and a failure is a
+    ProtocolError, which closes the connection and everything on it."""
+
+    def __init__(self, output: bytes) -> None:
+        self.output = output
+
+    async def run(
+        self,
+        command: str,
+        *,
+        check: bool = False,
+        input: str | None = None,
+        encoding: str = "utf-8",
+        errors: str = "strict",
+    ) -> Any:
+        del command, check, input
+        try:
+            stdout = self.output.decode(encoding, errors)
+        except UnicodeDecodeError as exc:
+            raise asyncssh.ProtocolError(str(exc)) from None
+        return SimpleNamespace(exit_status=0, stdout=stdout, stderr="")
+
+
+async def test_output_that_is_not_utf_8_is_read_rather_than_closing_the_connection() -> None:
+    """The pooled connection carries every terminal and feed on the server, so
+    one Latin-1 byte in a diff, or a cut through a character at the end of
+    one, must cost a replacement character and nothing more."""
+    conn = _AsyncsshLikeConnection(b"Ren\xe9,Z\xfcrich\n\xc3")
+
+    result = await ssh.run(cast(asyncssh.SSHClientConnection, conn), "git diff")
+
+    assert result.ok
+    assert result.stdout == "Ren�,Z�rich\n�"
 
 
 # --- parsing --------------------------------------------------------------------

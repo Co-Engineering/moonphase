@@ -37,9 +37,16 @@ MAX_PATCH_BYTES = 400_000
 # dataset is not something to diff every fifteen seconds, and the view says why.
 MAX_UNTRACKED_FILES = 2_000
 MAX_UNTRACKED_BYTES = 32 * 1024 * 1024
+# One new file past this is listed without its lines on its own, and does not
+# count towards the total. A compiled binary, a database or a download is not
+# read line by line on a phone, and it alone used to push the total over and
+# cost every new file the agent wrote its lines.
+MAX_UNTRACKED_FILE_BYTES = 1024 * 1024
 
 _SECTION = "###MOONPHASE-"
-_NAMES = frozenset({"ERROR", "BRANCH", "BASE", "STAT", "UNTRACKED", "CAPPED", "PATCH"})
+_NAMES = frozenset(
+    {"ERROR", "BRANCH", "BASE", "STAT", "UNTRACKED", "CAPPED", "TRUNCATED", "PATCH"}
+)
 _COUNT = re.compile(r"[0-9]+|-")
 
 
@@ -49,8 +56,9 @@ class ChangedFile:
     added: int = 0
     removed: int = 0
     # 'untracked' for a file git has never seen. It still has lines to show,
-    # unless there were too many new files to read them all. 'renamed' when
-    # git matched it to a file that is gone, which is then `previous_path`.
+    # unless it is too large on its own or there were too many new files to
+    # read them all. 'renamed' when git matched it to a file that is gone,
+    # which is then `previous_path`.
     status: str = "modified"
     previous_path: str | None = None
 
@@ -196,7 +204,19 @@ if [ -n "$SCRATCH" ]; then
     LISTED="$SCRATCH/untracked"
     git ls-files -z --others --exclude-standard 2>/dev/null > "$LISTED"
     COUNT=$(tr -cd '\\000' < "$LISTED" | wc -c)
-    BYTES=$(xargs -0 -r stat -c %s -- < "$LISTED" 2>/dev/null \\
+    # Each one too large to read, by name. "./" in front, so that find cannot
+    # take a file called "-delete" for an instruction; -prune, so that a
+    # nested repository is looked at and not into.
+    LARGE="$SCRATCH/large"
+    sed -z 's|^|./|' < "$LISTED" 2>/dev/null \\
+      | xargs -0 -r sh -c \\
+        'exec find "$@" -prune -type f -size +{MAX_UNTRACKED_FILE_BYTES}c -print0' sh \\
+        2>/dev/null > "$LARGE"
+    # Everything listed, less what is left out as too large. Subtracted rather
+    # than summed only below the limit, so that if picking them out failed
+    # they still count, and are then over the total rather than read.
+    BYTES=$({{ xargs -0 -r stat -c %s -- < "$LISTED"; \\
+      xargs -0 -r stat -c %s -- < "$LARGE" | sed 's/^/-/'; }} 2>/dev/null \\
       | awk '{{ s += $1 }} END {{ printf "%d\\n", s }}')
     # Written so that a count that did not come out as a number reads as over
     # the limit rather than under it.
@@ -206,7 +226,16 @@ if [ -n "$SCRATCH" ]; then
       # whole add without it, and one such directory should not cost every
       # other new file its lines. No split index, which would write a shared
       # index file into the repository's own git directory.
-      [ "$COUNT" -gt 0 ] && git -c core.splitIndex=false add -N -A --ignore-errors >/dev/null 2>&1
+      if [ -s "$LARGE" ]; then
+        # The whole worktree but the large files, each named exactly: a
+        # literal pathspec, so a "[1]" or "*" in a name is not a pattern.
+        {{ printf ':/\\000'; sed -z 's|^\\./|:(exclude,literal)|' < "$LARGE"; }} \\
+          > "$SCRATCH/pathspec"
+        git -c core.splitIndex=false add -N -A --ignore-errors \\
+          --pathspec-from-file="$SCRATCH/pathspec" --pathspec-file-nul >/dev/null 2>&1
+      elif [ "$COUNT" -gt 0 ]; then
+        git -c core.splitIndex=false add -N -A --ignore-errors >/dev/null 2>&1
+      fi
     else
       CAPPED="$COUNT $BYTES"
     fi
@@ -234,10 +263,47 @@ if [ -n "$CAPPED" ]; then
   echo "{_SECTION}CAPPED"
   echo "$CAPPED"
 fi
+
+# Edits to files that already existed first, then new files, then deleted
+# ones, each from what the one before left of the budget. In path order a new
+# lockfile or a deleted fixture that sorted before src/ used all of it, and the
+# edit that most needed reading had nothing to show. Each part is kept to one
+# byte past what is left, which is how a cut is known for certain rather than
+# guessed from the length of what arrives. Unquoted paths, so a file named in
+# any language is found by the same name in the patch as in the list above.
+TRUNCATED=""
+ORDERED=""
+if [ -n "$SCRATCH" ]; then
+  ORDERED=1
+  LEFT={limit}
+  for KIND in CMRTUX A D; do
+    git -c core.quotePath=false diff -M --diff-filter=$KIND "$REF" 2>/dev/null \\
+      | head -c $((LEFT + 1)) > "$SCRATCH/patch-$KIND" || {{ ORDERED=""; break; }}
+    SIZE=$(wc -c < "$SCRATCH/patch-$KIND")
+    if [ "$SIZE" -gt "$LEFT" ] 2>/dev/null; then
+      TRUNCATED=1
+      break
+    fi
+    LEFT=$((LEFT - SIZE))
+  done
+fi
+if [ -z "$ORDERED" ]; then
+  # Nowhere to keep the parts, so path order, read once more to know whether
+  # it was cut.
+  TRUNCATED=""
+  SIZE=$(git -c core.quotePath=false diff -M "$REF" 2>/dev/null | head -c {limit + 1} | wc -c)
+  [ "$SIZE" -gt {limit} ] 2>/dev/null && TRUNCATED=1
+fi
+if [ -n "$TRUNCATED" ]; then
+  echo "{_SECTION}TRUNCATED"
+fi
 echo "{_SECTION}PATCH"
-# Unquoted paths, so a file named in any language is found by the same name in
-# the patch as in the list above.
-git -c core.quotePath=false diff -M "$REF" 2>/dev/null | head -c {limit}
+if [ -n "$ORDERED" ]; then
+  cat "$SCRATCH/patch-CMRTUX" "$SCRATCH/patch-A" "$SCRATCH/patch-D" 2>/dev/null \\
+    | head -c {limit}
+else
+  git -c core.quotePath=false diff -M "$REF" 2>/dev/null | head -c {limit}
+fi
 """
 
 
@@ -276,7 +342,10 @@ def parse(stdout: str) -> Changes:
 
     files.sort(key=lambda f: (f.status == "untracked", -(f.added + f.removed)))
     changes.files = files
-    changes.truncated = len(changes.patch.encode("utf-8", "ignore")) >= MAX_PATCH_BYTES
+    # The script says when it cut the patch. Measured here instead, a patch of
+    # exactly the budget read as cut, and one cut inside a character or with
+    # bytes that are not UTF-8 changed length on the way through decoding.
+    changes.truncated = "TRUNCATED" in sections
     return changes
 
 

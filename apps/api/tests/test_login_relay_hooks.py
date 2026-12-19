@@ -102,7 +102,9 @@ class FakeServer:
         self.typed: list[str] = []
         self.refuse_keys = refuse_keys
 
-    async def run(self, command: str, check: bool = False, input: str | None = None):
+    async def run(
+        self, command: str, check: bool = False, input: str | None = None, **_: object
+    ):
         del check
         argv = shlex.split(command)
         if argv[:2] == ["docker", "ps"]:

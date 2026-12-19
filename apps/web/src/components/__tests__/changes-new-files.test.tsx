@@ -119,6 +119,41 @@ describe('Changes with new files and renames', () => {
     expect(screen.getByText(/\.gitignore/)).toBeTruthy()
   })
 
+  it('says the patch was cut short for an edit it never reached', async () => {
+    // "No textual diff" for a file the patch ran out of room before claimed
+    // there was nothing to read in an edit that was the point of the review.
+    serve(() => ({
+      ...body,
+      truncated: true,
+      patch: 'diff --git a/a.py b/a.py\n@@ -1 +1 @@\n-x\n+y',
+      files: [
+        { path: 'a.py', added: 1, removed: 1, status: 'modified', previous_path: null },
+        { path: 'src/app.py', added: 1, removed: 1, status: 'modified', previous_path: null },
+      ],
+    }))
+    render(<Changes projectId="p1" session="oliver-test" />)
+
+    await waitFor(() => expect(screen.getByText('src/app.py')).toBeTruthy())
+    fireEvent.click(screen.getByText('src/app.py'))
+
+    expect(screen.getByText(/cut short before it reached this file/)).toBeTruthy()
+    expect(screen.queryByText('No textual diff for this file.')).toBeNull()
+  })
+
+  it('still says there is no textual diff when nothing was cut', async () => {
+    serve(() => ({
+      ...body,
+      patch: '',
+      files: [{ path: 'a.py', added: 0, removed: 0, status: 'modified', previous_path: null }],
+    }))
+    render(<Changes projectId="p1" session="oliver-test" />)
+
+    await waitFor(() => expect(screen.getByText('a.py')).toBeTruthy())
+    fireEvent.click(screen.getByText('a.py'))
+
+    expect(screen.getByText('No textual diff for this file.')).toBeTruthy()
+  })
+
   it('keeps showing the diff when a poll says nothing has changed', async () => {
     Object.defineProperty(document, 'hidden', { configurable: true, get: () => hidden })
     const urls = serve((url) =>

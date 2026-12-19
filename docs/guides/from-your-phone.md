@@ -76,6 +76,11 @@ what you see is current rather than as old as the time you were away. Notificati
 arrive in the meantime, because they are pushed to the phone rather than fetched by the
 app.
 
+The one exception is the sound alert. With it turned on in Settings, the session list
+keeps refreshing while the window is hidden, since the sound is how you hear that a
+session is waiting when you are not looking, and in the desktop app, which has no push
+notifications, it is the only thing that tells you.
+
 What the server does send is compressed, and a [Changes](reviewing-changes.md) view left
 open while the agent sits idle sends a few bytes per refresh rather than the whole diff
 again.

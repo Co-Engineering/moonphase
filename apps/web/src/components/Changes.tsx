@@ -84,6 +84,7 @@ export function Changes({ projectId, session }: Props) {
                 <Patch
                   text={patches.get(file.path) ?? ''}
                   status={file.status}
+                  cut={data.truncated}
                 />
               )}
             </div>
@@ -116,14 +117,29 @@ function statusLabel(status: string): string {
   return '~'
 }
 
-function Patch({ text, status }: { text: string; status: string }) {
+/**
+ * One file's part of the patch. `cut` is whether the patch as a whole was cut
+ * short, which is then why a file can have no part in it at all.
+ */
+function Patch({ text, status, cut }: { text: string; status: string; cut: boolean }) {
   if (!text.trim()) {
-    // A new file has its lines here like any other, unless there were too many
-    // new files to read, or the patch was cut short before reaching it.
+    // A new file has its lines here like any other, unless it is too large to
+    // read every time this refreshes, there were too many new files, or the
+    // patch was cut short before it.
     if (status === 'untracked') {
       return (
         <p className="hint patch-note">
           A new file whose lines are not shown here. Open the session to read it.
+        </p>
+      )
+    }
+    // Saying "no textual diff" for a file the patch never reached hid an edit
+    // behind a claim that there was none.
+    if (cut) {
+      return (
+        <p className="hint patch-note">
+          The patch was cut short before it reached this file. Open the session to read
+          it.
         </p>
       )
     }
